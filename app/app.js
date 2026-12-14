@@ -68,33 +68,49 @@ function onBeat(j) {
 var hbBridge = null, hbSource = null;
 function lunaHeartbeat() {
   var B = window.WebOSServiceBridge || window.PalmServiceBridge; if (!B) return;
-  hbBridge = new B();
-  hbBridge.onservicecallback = function (s) {
+  var b = new B(); hbBridge = b;
+  b.onservicecallback = function (s) {
+    if (hbBridge !== b) return;
     var j = null; try { j = JSON.parse(s); } catch (e) {}
     if (!j) return;
-    if (j.returnValue === false) { setTimeout(lunaHeartbeat, 3000); return; }
+    if (j.returnValue === false) { setTimeout(function () { if (hbBridge === b) lunaHeartbeat(); }, 3000); return; }
     onBeat(j);
   };
-  hbBridge.call(SVC + "heartbeat", JSON.stringify({ subscribe: true }));
+  b.call(SVC + "heartbeat", JSON.stringify({ subscribe: true }));
 }
-function heartbeat() {
-  if (useHttp && window.EventSource) {
-    var opened = false, es = null;
-    try { es = new EventSource(DAEMON + "/events"); } catch (e) { es = null; }
-    if (es) {
-      hbSource = es;
-      es.onopen = function () { opened = true; };
-      es.onmessage = function (ev) { var j = null; try { j = JSON.parse(ev.data); } catch (e) {} if (j) onBeat(j); };
-      es.onerror = function () {
-        if (opened) return; /* was connected: EventSource reconnects by itself */
-        try { es.close(); } catch (e) {}
-        hbSource = null; tlog("events: EventSource failed, using Luna heartbeat");
-        lunaHeartbeat();
-      };
+function stopLunaHeartbeat() { var b = hbBridge; hbBridge = null; if (b) { try { b.cancel(); } catch (e) {} } }
+/* EventSource on kick-daemon; on failure (or a lost stream that does not come back within 10 s) use the
+   Luna heartbeat, and retry the daemon once a minute so the app moves back when the daemon returns. */
+function esHeartbeat(retry) {
+  var opened = false, es = null;
+  try { es = new EventSource(DAEMON + "/events"); } catch (e) { es = null; }
+  if (!es) { if (!hbBridge) lunaHeartbeat(); return; }
+  hbSource = es;
+  function giveUp(why) {
+    if (hbSource !== es) return;
+    hbSource = null;
+    try { es.close(); } catch (e) {}
+    if (!retry) tlog("events: EventSource " + why + ", using Luna heartbeat");
+    if (!hbBridge) lunaHeartbeat();
+    setTimeout(function () { if (!hbSource) esHeartbeat(true); }, 60000);
+  }
+  es.onopen = function () {
+    opened = true;
+    if (hbBridge) { stopLunaHeartbeat(); tlog("events: back on kick-daemon EventSource"); refreshState(); }
+  };
+  es.onmessage = function (ev) { var j = null; try { j = JSON.parse(ev.data); } catch (e) {} if (j) onBeat(j); };
+  es.onerror = function () {
+    if (opened && es.readyState !== 2) { /* stream dropped; EventSource reconnects by itself */
+      opened = false;
+      setTimeout(function () { if (!opened) giveUp("lost"); }, 10000);
       return;
     }
-  }
-  lunaHeartbeat();
+    giveUp(opened ? "closed" : "failed");
+  };
+}
+function heartbeat() {
+  if (useHttp && window.EventSource) esHeartbeat(false);
+  else lunaHeartbeat();
 }
 
 /* ---------- state ---------- */
