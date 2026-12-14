@@ -101,9 +101,12 @@ async fn guard(State(st): State<Arc<AppState>>, req: Request, next: Next) -> Res
                     st.log(format!("first file:// TV-app request: POST {path} -> {}", r.status().as_u16()));
                 }
                 st.tv_rpc_us.fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
-            } else if tv_app && path == "/events" {
+            } else if path == "/events" && (tv_app || (origin.is_none() && peer.map(util::is_loopback).unwrap_or(false))) {
+                // WebAppMgr may send no Origin at all for EventSource from a packaged file:// app.
                 let n = st.tv_sse.fetch_add(1, Ordering::Relaxed) + 1;
-                st.log(format!("TV-app EventSource connected to /events (#{n})"));
+                if n <= 20 {
+                    st.log(format!("TV-app EventSource connected to /events (#{n}, origin={}) -> {}", origin.as_deref().unwrap_or("-"), r.status().as_u16()));
+                }
             }
             for (k, v) in hs {
                 r.headers_mut().insert(k, v);

@@ -114,6 +114,22 @@ pub fn parse_data(bytes: &[u8]) -> Result<(Data, usize), String> {
 /// Load the data file. Missing -> empty defaults. Corrupt -> copied aside to <path>.corrupt-<ms>
 /// before we start from defaults, so a later save can never destroy the only copy.
 pub fn load(path: &Path) -> (Data, String) {
+    let (d, msg) = load_inner(path);
+    // Something on webOS (seen after a reboot) can leave /media/developer files 0777; the data file
+    // holds secrets, so put it back to 0600 on every start.
+    match fs::metadata(path) {
+        Ok(m) if m.permissions().mode() & 0o077 != 0 => {
+            let was = m.permissions().mode() & 0o777;
+            match fs::set_permissions(path, fs::Permissions::from_mode(0o600)) {
+                Ok(()) => (d, format!("{msg}; mode {was:o} -> 600")),
+                Err(e) => (d, format!("{msg}; WARNING mode {was:o}, chmod 600 failed: {e}")),
+            }
+        }
+        _ => (d, msg),
+    }
+}
+
+fn load_inner(path: &Path) -> (Data, String) {
     match fs::read(path) {
         Ok(bytes) => match parse_data(&bytes) {
             Ok((d, 0)) => {
@@ -272,6 +288,19 @@ impl Data {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn load_tightens_world_readable_data_file() {
+        let dir = std::env::temp_dir().join(format!("kd-perm-{}", crate::util::now_ms()));
+        fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("d.json");
+        fs::write(&p, b"{}").unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o777)).unwrap();
+        let (_, msg) = load(&p);
+        assert!(msg.contains("777 -> 600"), "{msg}");
+        assert_eq!(fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     /// A file exactly as service.js JSON.stringify(data) writes it.
     const NODE_FILE: &str = r#"{"clientId":"abc","clientSecret":"s3cr3t","redirectMode":"lan","oauth":{"access_token":"AT","refresh_token":"RT","expires_at":1765584000000,"scope":"user:read channel:read chat:write","token_type":"Bearer"},"user":{"id":123,"name":"kezz","pic":""},"sessionToken":"tok123456789","channels":[{"slug":"xqc","name":"xQc","pinned":true,"src":"kick","added":1765584000000},{"slug":"adinross","name":"adinross","pinned":false,"src":"manual","added":1765584000001}],"followSync":{"at":1765584000002,"ok":true,"count":2},"pending":{}}"#;

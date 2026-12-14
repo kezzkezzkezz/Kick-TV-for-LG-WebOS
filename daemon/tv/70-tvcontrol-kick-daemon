@@ -12,6 +12,7 @@ OFF=/media/developer/kick-daemon.disabled
 [ -f "$OFF" ] && exit 0
 [ -f "$BIN" ] || exit 0
 chmod 0755 "$BIN" 2>/dev/null
+[ -f "$DATA" ] && chmod 0600 "$DATA" 2>/dev/null
 if [ -f "$PIDF" ] && kill -0 "$(cat "$PIDF" 2>/dev/null)" 2>/dev/null; then exit 0; fi
 sh -c '
   while [ ! -f "$3" ]; do
