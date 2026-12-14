@@ -1,0 +1,33 @@
+# Rust build output
+/daemon/target/
+target/
+
+# Node
+node_modules/
+
+# webOS packages / build output
+*.ipk
+*.ipk.sha256
+k.ipk
+
+# Compiled TV binaries / probes
+/daemon/kick-daemon
+kick-daemon-probe
+*.armv7
+
+# Runtime data (contains Kick tokens / secrets) - never commit
+tvcontrol-kick-data.json*
+*kick-data*.json
+seed.json
+.env
+.env.*
+!.env.example
+
+# Editors / OS junk
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store
+Thumbs.db
+desktop.ini

@@ -1,0 +1,24 @@
+#!/bin/sh
+# /var/lib/webosbrew/init.d/70-tvcontrol-kick-daemon
+# Starts kick-daemon (Rust backend for com.tvcontrol.kick) on 0.0.0.0:8787 under a tiny restart loop.
+# Never blocks boot: everything runs in the background. Single instance via a supervisor pid file.
+# Rollback: touch /media/developer/kick-daemon.disabled, kill the supervisor and the daemon
+#           (the Kick app then falls back to the Node Luna service automatically).
+BIN=/media/developer/kick-daemon/kick-daemon
+DATA=/media/developer/tvcontrol-kick-data.json
+LOG=/tmp/kick-daemon.log
+PIDF=/tmp/kick-daemon.supervisor.pid
+OFF=/media/developer/kick-daemon.disabled
+[ -f "$OFF" ] && exit 0
+[ -f "$BIN" ] || exit 0
+chmod 0755 "$BIN" 2>/dev/null
+if [ -f "$PIDF" ] && kill -0 "$(cat "$PIDF" 2>/dev/null)" 2>/dev/null; then exit 0; fi
+sh -c '
+  while [ ! -f "$3" ]; do
+    if [ -f "$4" ] && [ "$(wc -c < "$4")" -gt 262144 ]; then : > "$4"; fi
+    "$1" --bind 0.0.0.0:8787 --data "$2" >> "$4" 2>&1
+    sleep 3
+  done
+' kick-daemon-supervisor "$BIN" "$DATA" "$OFF" "$LOG" </dev/null >/dev/null 2>&1 &
+echo $! > "$PIDF"
+exit 0

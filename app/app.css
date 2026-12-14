@@ -1,0 +1,84 @@
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{width:1920px;height:1080px;overflow:hidden;background:#0B0E0F;color:#E8EAEB;font-family:"LG Smart UI","Museo Sans",Arial,sans-serif}
+.hidden{display:none!important}
+#app{position:absolute;left:0;top:0;width:1920px;height:1080px}
+#rail{position:absolute;left:0;top:0;bottom:0;width:300px;background:#070909;border-right:2px solid #15191B;padding:48px 24px}
+.logo{height:90px;margin:0 0 40px 16px}.logo img{height:64px}
+.ritem{display:flex;align-items:center;height:76px;padding:0 20px;margin-bottom:12px;border-radius:16px;font-size:30px;font-weight:700;color:#9AA1A5;border:3px solid transparent;transition:background .15s,color .15s,transform .15s}
+.ritem .ric{width:52px;height:32px;color:#5C6468}.ritem .ric svg{width:30px;height:30px;fill:currentColor}
+.ritem.active{color:#FFFFFF}.ritem.active .ric{color:#53FC18}
+.ritem.focus{background:#53FC18;color:#0B0E0F;transform:scale(1.04)}.ritem.focus .ric{color:#0B0E0F}
+.rfoot{position:absolute;left:24px;right:24px;bottom:40px;font-size:22px;color:#7D8589;line-height:1.4}
+#main{position:absolute;left:300px;top:0;right:0;bottom:0}
+#head{height:150px;padding:56px 64px 0 64px}
+#head h1{font-size:52px;font-weight:800;letter-spacing:-1px;display:inline-block}
+#sub{display:inline-block;margin-left:24px;font-size:26px;color:#7D8589;vertical-align:10px}
+#content{position:absolute;left:0;right:0;top:150px;bottom:0;overflow:hidden;padding:0 40px 0 64px}
+.scroller{position:absolute;left:0;right:0;top:0;bottom:0;overflow-y:auto;padding:16px 40px 80px 64px}
+.scroller::-webkit-scrollbar{display:none}
+.section{font-size:30px;font-weight:800;margin:18px 0 18px 4px;color:#FFFFFF}.section i{font-style:normal;color:#53FC18;margin-left:10px;font-size:26px}
+.chips{white-space:nowrap;overflow:hidden;height:86px;padding:8px 4px}
+.chip{display:inline-block;height:62px;line-height:56px;padding:0 28px;margin-right:16px;border-radius:31px;background:#1A1F21;font-size:26px;font-weight:700;color:#C9CDCF;border:3px solid transparent}
+.chip.sel{background:#22301A;color:#53FC18}
+.chip.focus{background:#53FC18;color:#0B0E0F;border-color:#53FC18}
+.grid{font-size:0}
+.card{display:inline-block;vertical-align:top;width:452px;margin:0 28px 36px 0;border-radius:18px;font-size:24px;border:4px solid transparent;transition:transform .15s,border-color .15s;background:#111517}
+.card .th{position:relative;width:444px;height:250px;border-radius:14px 14px 0 0;background:#1A1F21 center/cover no-repeat;overflow:hidden}
+.card .th .av{position:absolute;left:50%;top:50%;width:140px;height:140px;margin:-70px 0 0 -70px;border-radius:50%;background:#2A3034 center/cover no-repeat;font-size:60px;line-height:140px;text-align:center;font-weight:800;color:#9AA1A5}
+.card .badge{position:absolute;left:14px;top:14px;background:#E91916;color:#fff;font-size:20px;font-weight:800;padding:3px 10px;border-radius:6px}
+.card .vc{position:absolute;left:14px;bottom:14px;background:rgba(0,0,0,.75);color:#fff;font-size:22px;font-weight:700;padding:3px 12px;border-radius:6px}
+.card .vc b{color:#53FC18;margin-right:6px}
+.card .pin{position:absolute;right:14px;top:14px;color:#53FC18;font-size:28px}
+.card .meta{padding:14px 18px 18px 18px;height:124px}
+.card .nm{font-size:28px;font-weight:800;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.card .tt{font-size:22px;color:#AEB4B7;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:4px}
+.card .ct{font-size:20px;color:#53FC18;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:6px}
+.card.off .th{background-color:#14181A}.card.off .av{filter:grayscale(1);opacity:.7}
+.card.focus{border-color:#53FC18;transform:scale(1.05);box-shadow:0 18px 50px rgba(0,0,0,.6)}
+.empty{font-size:30px;color:#9AA1A5;line-height:1.5;padding:40px 4px;max-width:1200px}.empty b{color:#53FC18}
+.btn{display:inline-block;height:72px;line-height:66px;padding:0 36px;margin:0 20px 20px 0;border-radius:14px;background:#1A1F21;font-size:28px;font-weight:800;color:#E8EAEB;border:3px solid #2A3034}
+.btn.focus{background:#53FC18;color:#0B0E0F;border-color:#53FC18}
+.searchbar{height:90px;line-height:84px;border-radius:16px;background:#14181A;border:3px solid #2A3034;font-size:34px;padding:0 30px;color:#7D8589;margin:10px 4px 30px 4px;width:1200px}
+.searchbar.focus{border-color:#53FC18;color:#fff}.searchbar b{color:#fff}
+.acct{font-size:0}
+.acol{display:inline-block;vertical-align:top;font-size:28px}
+.qrbox{width:470px;height:470px;background:#fff;border-radius:22px;padding:25px;margin-right:60px}
+#qr{width:420px;height:420px}
+.url{font-size:44px;font-weight:800;color:#53FC18;margin:6px 0 24px 0}
+.kv{font-size:28px;color:#C9CDCF;margin:10px 0}.kv b{color:#fff}.kv .g{color:#53FC18}.kv .r{color:#FF6B6B}
+.steps{font-size:24px;color:#9AA1A5;line-height:1.5;margin:20px 0 28px 0;max-width:1000px}
+#player{position:absolute;left:0;top:0;width:1920px;height:1080px;background:#000;z-index:10}
+#video{position:absolute;left:0;top:0;width:1920px;height:1080px;background:#000}
+#player.withchat #video{width:1460px;height:821px;top:130px}
+#pmsg{position:absolute;left:0;right:0;top:470px;text-align:center;font-size:40px;font-weight:700;color:#fff;text-shadow:0 2px 10px #000}
+#chat{position:absolute;right:0;top:0;bottom:0;width:460px;background:#0B0E0F;border-left:2px solid #1A1F21}
+#chathead{height:70px;line-height:70px;padding:0 22px;font-size:26px;font-weight:800;border-bottom:2px solid #1A1F21}
+#chatstat{float:right;font-size:20px;color:#53FC18;font-weight:700}
+#chatlist{position:absolute;left:0;right:0;top:72px;bottom:0;overflow:hidden;padding:10px 18px;font-size:23px;line-height:1.4}
+.cm{margin:0 0 9px 0;word-wrap:break-word}.cm .u{font-weight:800;margin-right:6px}.cm img{height:30px;vertical-align:middle;margin:0 2px}.cm.me{background:#16220F;border-radius:8px;padding:4px 8px}.cm.note{color:#7D8589;font-style:italic}
+#osd{position:absolute;left:0;right:0;bottom:0;height:300px;padding:40px 60px;background:linear-gradient(to top,rgba(0,0,0,.92),rgba(0,0,0,.6) 60%,rgba(0,0,0,0));transition:opacity .3s}
+#player.withchat #osd{right:460px}
+#osd.fade{opacity:0}
+#osdinfo{display:flex;align-items:center;height:110px}
+#osdav{width:96px;height:96px;border-radius:50%;background:#2A3034 center/cover no-repeat;margin-right:26px;border:3px solid #53FC18;flex:none}
+.osdtxt{min-width:0;flex:1}
+#osdlat{font-size:22px;color:#FFD25A;margin-left:4px}#osdname{font-size:38px;font-weight:800}#osdtitle{font-size:26px;color:#C9CDCF;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}#osdmeta{font-size:22px;color:#53FC18;margin-top:4px}
+#osdbtns{margin-top:26px;white-space:nowrap}
+.obtn{display:inline-block;height:64px;line-height:58px;padding:0 24px;margin-right:14px;border-radius:32px;background:rgba(40,46,50,.9);font-size:24px;font-weight:700;border:3px solid transparent}
+.obtn.focus{background:#53FC18;color:#0B0E0F}
+#qmenu{position:absolute;left:60px;bottom:120px;background:#14181A;border:2px solid #2A3034;border-radius:16px;padding:12px;min-width:300px}
+.qitem{height:60px;line-height:56px;padding:0 24px;font-size:26px;font-weight:700;border-radius:10px;border:2px solid transparent}
+.qitem.cur{color:#53FC18}.qitem.focus{background:#53FC18;color:#0B0E0F}
+#osk{position:absolute;left:0;top:0;width:1920px;height:1080px;background:rgba(0,0,0,.78);z-index:30}
+#oskbox{position:absolute;left:310px;top:250px;width:1300px;background:#111517;border:2px solid #2A3034;border-radius:24px;padding:36px}
+#osklabel{font-size:26px;color:#9AA1A5;margin-bottom:12px}
+#osktext{height:84px;line-height:80px;font-size:38px;background:#0B0E0F;border:3px solid #53FC18;border-radius:14px;padding:0 24px;margin-bottom:26px;white-space:nowrap;overflow:hidden}
+#oskkeys{font-size:0}
+.key{display:inline-block;width:94px;height:76px;line-height:72px;margin:0 8px 10px 0;text-align:center;font-size:32px;font-weight:700;background:#1F2528;border-radius:12px;border:3px solid transparent}
+.key.wide{width:196px;font-size:26px}.key.xwide{width:400px;font-size:26px}
+.key.focus{background:#53FC18;color:#0B0E0F}
+#toast{position:absolute;left:50%;bottom:70px;width:900px;margin-left:-450px;text-align:center;background:#14181A;border:2px solid #53FC18;color:#fff;font-size:28px;font-weight:700;padding:20px;border-radius:16px;opacity:0;transition:opacity .3s;z-index:40}
+#toast.show{opacity:1}
+.focus{outline:none}
+
+#osdmeta{display:inline-block}

@@ -1,0 +1,6 @@
+{
+  "name": "com.tvcontrol.kick.service",
+  "version": "1.0.0",
+  "description": "Kick TV service + phone companion",
+  "main": "service.js"
+}

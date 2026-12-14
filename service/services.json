@@ -1,0 +1,10 @@
+{
+  "id": "com.tvcontrol.kick.service",
+  "description": "Kick TV service",
+  "services": [
+    {
+      "name": "com.tvcontrol.kick.service",
+      "description": "Kick API proxy, OAuth and phone companion server"
+    }
+  ]
+}

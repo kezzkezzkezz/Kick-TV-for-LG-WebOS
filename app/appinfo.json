@@ -1,0 +1,15 @@
+{
+  "id": "com.tvcontrol.kick",
+  "version": "1.0.0",
+  "vendor": "Tv Control",
+  "type": "web",
+  "main": "index.html",
+  "title": "Kick",
+  "appDescription": "TV-friendly Kick client with phone companion (fork of Kick TV by Ahmet Baris, MIT)",
+  "icon": "icon.png",
+  "largeIcon": "largeIcon.png",
+  "bgColor": "#0B0E0F",
+  "iconColor": "#0B0E0F",
+  "resolution": "1920x1080",
+  "disableBackHistoryAPI": true
+}

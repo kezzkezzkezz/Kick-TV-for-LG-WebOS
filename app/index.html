@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Kick</title>
+<link rel="stylesheet" href="app.css"></head>
+<body>
+<div id="app">
+  <nav id="rail">
+    <div class="logo"><img src="logo.png" alt="KICK"></div>
+    <div class="ritem focusable" data-nav="following" tabindex="-1"><span class="ric"><svg viewBox="0 0 24 24"><path d="M12 2l3.1 6.3 6.9 1-5 4.9 1.2 6.8L12 17.8 5.8 21l1.2-6.8-5-4.9 6.9-1z"/></svg></span><span class="rlb">Following</span></div>
+    <div class="ritem focusable" data-nav="browse" tabindex="-1"><span class="ric"><svg viewBox="0 0 24 24"><path d="M3 3h8v8H3zm10 0h8v8h-8zM3 13h8v8H3zm10 0h8v8h-8z"/></svg></span><span class="rlb">Browse</span></div>
+    <div class="ritem focusable" data-nav="search" tabindex="-1"><span class="ric"><svg viewBox="0 0 24 24"><path d="M10 2a8 8 0 016.3 12.9l5.4 5.4-1.4 1.4-5.4-5.4A8 8 0 1110 2zm0 2a6 6 0 100 12 6 6 0 000-12z"/></svg></span><span class="rlb">Search</span></div>
+    <div class="ritem focusable" data-nav="account" tabindex="-1"><span class="ric"><svg viewBox="0 0 24 24"><path d="M12 2a5 5 0 110 10 5 5 0 010-10zm0 12c5 0 9 2.5 9 6v2H3v-2c0-3.5 4-6 9-6z"/></svg></span><span class="rlb">Account</span></div>
+    <div class="rfoot" id="railuser"></div>
+  </nav>
+  <main id="main">
+    <header id="head"><h1 id="title">Browse</h1><div id="sub"></div></header>
+    <div id="content"></div>
+  </main>
+</div>
+<div id="player" class="hidden">
+  <video id="video" autoplay></video>
+  <div id="pmsg" class="hidden"></div>
+  <div id="chat" class="hidden"><div id="chathead"><span>Chat</span><span id="chatstat">Connecting...</span></div><div id="chatlist"></div></div>
+  <div id="osd">
+    <div id="osdinfo"><div id="osdav"></div><div class="osdtxt"><div id="osdname"></div><div id="osdtitle"></div><div id="osdmeta"></div><span id="osdlat"></span></div></div>
+    <div id="osdbtns">
+      <div class="obtn focusable" data-act="golive" tabindex="-1">&#9679; Go Live</div>
+      <div class="obtn focusable" data-act="lowlat" tabindex="-1">Low latency: <b id="latlabel">On</b></div>
+      <div class="obtn focusable" data-act="quality" tabindex="-1">Quality: <b id="qlabel">Auto</b></div>
+      <div class="obtn focusable" data-act="chat" tabindex="-1">Chat: <b id="chatlabel">On</b></div>
+      <div class="obtn focusable" data-act="send" tabindex="-1">Send chat</div>
+      <div class="obtn focusable" data-act="follow" tabindex="-1" id="followbtn">Follow</div>
+      <div class="obtn focusable" data-act="back" tabindex="-1">Back</div>
+    </div>
+  </div>
+  <div id="qmenu" class="hidden"></div>
+</div>
+<div id="osk" class="hidden"><div id="oskbox"><div id="osklabel"></div><div id="osktext"></div><div id="oskkeys"></div></div></div>
+<div id="toast"></div>
+<script src="hls.min.js"></script>
+<script src="qrcode.js"></script>
+<script src="app.js"></script>
+</body></html>

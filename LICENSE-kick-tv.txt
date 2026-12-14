@@ -1,0 +1,1 @@
+Forked from barisahmet/kick-tv-webos (MIT License, Copyright (c) Ahmet Baris). hls.min.js (Apache-2.0) and qrcode.js (MIT, Kazuhiko Arase) are reused unchanged.
