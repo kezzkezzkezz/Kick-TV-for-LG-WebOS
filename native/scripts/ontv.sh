@@ -4,7 +4,7 @@
 #   2. arms a watchdog that restores the TV even if this shell dies
 #   3. runs one short test with the native app (always with a runsecs safety net)
 #   4. puts the TV back (relaunch com.tvcontrol.kick with {"play": slug}, or relaunch the previous app)
-# Usage: ontv.sh record | install <ipk> | nav | start <pairs> | fmt | susp | back | restore | remove
+# Usage: ontv.sh record | install <ipk> | nav | start <pairs> | fmt | susp | back | run <name> <maxsecs> <params-json> | upload <name> | restore | remove
 APP=com.tvcontrol.nativeplayer
 DIR=/media/developer/apps/usr/palm/applications/$APP
 B=/tmp/burst
@@ -15,20 +15,36 @@ fg() { $LS luna://com.webos.applicationManager/getForegroundAppInfo '{}' 2>/dev/
 cur_slug() { curl -s -m 5 -X POST -H 'Content-Type: application/json' -d '{}' http://127.0.0.1:8787/rpc/getState | sed -n 's/.*"playing":{"slug":"\([^"]*\)".*/\1/p'; }
 launch() { $LS luna://com.webos.applicationManager/launch "$1" >/dev/null 2>&1; }
 
+# The app to return to must never be the native test app, an HDMI input or nothing: a record taken while a burst
+# was still on screen (or after a timed-out relaunch) once left the TV stranded on the native app. Such values fall
+# back to the last good record, else to com.tvcontrol.kick playing the daemon's current slug.
+sane_fg() { case "$1" in ""|$APP|com.webos.app.hdmi*|com.webos.app.livetv|com.webos.app.inputcommon) return 1 ;; esac; return 0; }
 record() {
-  FG=$(fg); SLUG=$(cur_slug)
+  FG=$(fg); SLUG=$(cur_slug); GFG=; GSLUG=
+  [ -f $B/good.env ] && { GFG=$(sed -n 's/^FG=//p' $B/good.env); GSLUG=$(sed -n 's/^SLUG=//p' $B/good.env); }
+  if ! sane_fg "$FG"; then
+    echo "record: foreground '$FG' is not a safe place to return to"
+    if sane_fg "$GFG"; then FG=$GFG; else FG=com.tvcontrol.kick; fi
+  fi
+  [ -z "$SLUG" ] && [ "$FG" = com.tvcontrol.kick ] && SLUG=$GSLUG
   printf 'FG=%s\nSLUG=%s\nAT=%s\n' "$FG" "$SLUG" "$(date +%T)" > $B/state.env
+  cp $B/state.env $B/good.env
   echo "recorded: fg=$FG watching=$SLUG at $(date +%T)"
 }
 restore() {
   . $B/state.env
   killall kickplayer 2>/dev/null
+  if ! sane_fg "$FG"; then FG=com.tvcontrol.kick; [ -z "$SLUG" ] && [ -f $B/good.env ] && SLUG=$(sed -n 's/^SLUG=//p' $B/good.env); fi
   case "$FG" in
     com.tvcontrol.kick) if [ -n "$SLUG" ]; then launch "{\"id\":\"com.tvcontrol.kick\",\"params\":{\"play\":\"$SLUG\"}}"; else launch '{"id":"com.tvcontrol.kick"}'; fi ;;
-    "") ;;
     *) launch "{\"id\":\"$FG\"}" ;;
   esac
   sleep 3
+  if [ "$(fg)" = "$APP" ] || [ -z "$(fg)" ]; then # first launch did not take: kill the app and try once more
+    killall kickplayer 2>/dev/null; sleep 2
+    if [ -n "$SLUG" ]; then launch "{\"id\":\"com.tvcontrol.kick\",\"params\":{\"play\":\"$SLUG\"}}"; else launch '{"id":"com.tvcontrol.kick"}'; fi
+    sleep 3
+  fi
   echo "restored: fg now $(fg) (was $FG, slug $SLUG)"
 }
 arm() { # watchdog: restore after $1 s if the native app still owns the screen
@@ -51,7 +67,7 @@ run_native() { # $1 params object, $2 max seconds, $3 name
   echo "launch_epoch_ms=$LAUNCH_MS"
 }
 extract() { # name
-  grep -E "start pid|mark \+|NDL_DirectMedia(Init|Load)|NDL callback|format change|preloaded|reload|decoder ready|event type|suspend|resume|key->present|ui frames|first UI frame|fonts loaded|SCRIPT|KEY |errors:|A/V offset|resources:|exit|clean|phase|stall|NDL_DirectMediaUnload|open failed|decoder failed" $B/$1.log | sed -E 's/token=[^ &"]*/token=REDACTED/g' | cut -c1-230
+  grep -E "start pid|mark \+|NDL_DirectMedia(Init|Load)|NDL callback|format change|preloaded|reload|decoder ready|event type|suspend|resume|key->present|ui frames|first UI frame|fonts loaded|SCRIPT|KEY |daemon has|errors:|A/V offset|resources:|exit|clean|phase|stall|NDL_DirectMediaUnload|open failed|decoder failed" $B/$1.log | sed -E 's/token=[^ &"]*/token=REDACTED/g' | cut -c1-230
   grep STAT $B/$1.log | tail -1 | sed -E 's/^.*(t=[0-9]+s fps=[^ ]+).*(rss=[0-9]+KB cpu=[0-9]+%).*/\1 \2/'
 }
 
@@ -101,5 +117,18 @@ case "$1" in
     arm 100
     run_native "{\"slug\":\"$SLUG\",\"keys\":\"wait9000,back,wait2000,play:$SLUG,wait9000,back,wait1500,back,back,right,ok\",\"runsecs\":50}" 60 back
     disarm; restore; extract back ;;
+  run) # $2 name, $3 max seconds, $4 launch params. A "yellow" key in the keys script is a screenshot marker (it does nothing in the app).
+    NAME=$2; record; arm $(( $3 + 50 ))
+    rm -f $B/$NAME-*.jpg $B/$NAME.done $LOG
+    ( n=0; while [ ! -f $B/$NAME.done ]; do
+        c=$(grep -c "SCRIPT Key(Yellow)" $LOG 2>/dev/null); c=${c:-0}
+        while [ $n -lt $c ]; do n=$((n+1)); $LS luna://com.webos.service.capture/executeOneShot "{\"path\":\"$B/$NAME-$n.jpg\",\"method\":\"DISPLAY\",\"width\":1280,\"height\":720,\"format\":\"JPG\"}" >/dev/null 2>&1; done
+        sleep 0.2; done ) &
+    run_native "$4" $3 $NAME
+    touch $B/$NAME.done; sleep 1; disarm; restore; extract $NAME
+    ls $B/$NAME-*.jpg 2>/dev/null | wc -l | sed 's/$/ screenshots/'
+    grep -E "daemon has|events:|chat:" $B/$NAME.log | sed -E 's/^ *[0-9.]+ //' | sort | uniq -c | head -8 ;;
+  upload) # $2 name: PUT screenshots to the PC receiver (recv.py on 8766)
+    for f in $B/$2-*.jpg; do [ -f "$f" ] && curl -s -T "$f" http://10.1.1.86:8766/n2tv-$(basename $f) >/dev/null; done; echo "uploaded $(ls $B/$2-*.jpg 2>/dev/null | wc -l)" ;;
   *) echo "usage: ontv.sh record|install <ipk>|nav|start <pairs>|fmt|susp|back|restore|remove" ;;
 esac

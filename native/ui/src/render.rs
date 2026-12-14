@@ -162,7 +162,8 @@ fn following(app: &App, cv: &mut Canvas, f: &mut Fonts) {
     } else {
         f.draw(cv, CONTENT_X, 160 + offy, "Nobody you follow is live right now.", Weight::Regular, 30, TEXT2);
     }
-    if items.len() > nlive {
+    // with nobody live the offline cards start right under the "Nobody you follow is live" line: no second label
+    if items.len() > nlive && nlive > 0 {
         let y = row_y(live_rows) - 70 + offy;
         let w = f.draw(cv, CONTENT_X, y, "Offline", Weight::SemiBold, 30, TEXT);
         f.draw(cv, CONTENT_X + w + 14, y, &(items.len() - nlive).to_string(), Weight::SemiBold, 30, TEXT3);
