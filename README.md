@@ -109,6 +109,5 @@ Vendored third-party files in `app/`:
 - `hls.min.js` - hls.js 1.7.3, Apache License 2.0 (unchanged from upstream).
 - `qrcode.js` - QR Code generator by Kazuhiko Arase, MIT License (unchanged from upstream).
 
-A top-level license for this project's own changes has **not** been chosen yet. Note that the upstream
-MIT license requires its copyright and permission notice to be kept; the full MIT text is not included
-in this repository yet.
+This project is released under the [MIT License](LICENSE), which keeps the original copyright notice
+from `barisahmet/kick-tv-webos` alongside the copyright for this fork's changes.
