@@ -1,0 +1,13 @@
+[package]
+name = "ipkpack"
+version = "0.1.0"
+edition = "2021"
+description = "Packs a webOS native app folder into an installable IPK (replaces the spike's Python packer)"
+license = "MIT"
+
+[dependencies]
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+
+[profile.release]
+opt-level = "s"
+strip = true

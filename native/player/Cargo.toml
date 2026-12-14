@@ -1,0 +1,23 @@
+[package]
+name = "kickplayer"
+version = "0.3.0"
+edition = "2021"
+description = "Kick TV native player (milestone N3): HLS + MPEG-TS demux, NDL hardware H.264, symphonia AAC"
+license = "MIT"
+
+[features]
+default = ["tv"]
+# "tv" links the TV's SDL2, SDL2_ttf and libNDL_directmedia. Build without it (--no-default-features)
+# to run the headless pipeline (network + demux + AAC decode + pacing) on a desktop.
+tv = []
+
+[dependencies]
+ureq = { version = "2.12", default-features = false, features = ["tls"] }
+symphonia = { version = "0.5", default-features = false, features = ["aac"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
+panic = "abort"
+codegen-units = 1

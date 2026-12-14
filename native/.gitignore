@@ -1,0 +1,7 @@
+target/
+target-tv/
+pkg/
+sysroot/
+testdata/
+*.ipk
+*.log
