@@ -1,0 +1,187 @@
+//! Software RGBA canvas (0xAARRGGBB, straight alpha). The TV uploads it to one SDL texture
+//! (SDL_PIXELFORMAT_ARGB8888); transparent pixels let the NDL video plane show through.
+
+pub type Argb = u32;
+
+pub const fn rgb(r: u8, g: u8, b: u8) -> Argb { 0xff00_0000 | (r as u32) << 16 | (g as u32) << 8 | b as u32 }
+pub const fn rgba(r: u8, g: u8, b: u8, a: u8) -> Argb { (a as u32) << 24 | (r as u32) << 16 | (g as u32) << 8 | b as u32 }
+pub fn with_alpha(c: Argb, a: u8) -> Argb { (c & 0x00ff_ffff) | ((a as u32) << 24) }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rect { pub x: i32, pub y: i32, pub w: i32, pub h: i32 }
+impl Rect {
+    pub const fn new(x: i32, y: i32, w: i32, h: i32) -> Rect { Rect { x, y, w, h } }
+    pub fn inset(&self, d: i32) -> Rect { Rect::new(self.x + d, self.y + d, self.w - 2 * d, self.h - 2 * d) }
+    pub fn right(&self) -> i32 { self.x + self.w }
+    pub fn bottom(&self) -> i32 { self.y + self.h }
+}
+
+pub struct Canvas { pub w: i32, pub h: i32, pub px: Vec<Argb>, clip: Rect }
+
+impl Canvas {
+    pub fn new(w: i32, h: i32) -> Canvas { Canvas { w, h, px: vec![0; (w * h) as usize], clip: Rect::new(0, 0, w, h) } }
+    pub fn clear(&mut self, c: Argb) { self.px.fill(c); }
+    pub fn set_clip(&mut self, r: Option<Rect>) {
+        let full = Rect::new(0, 0, self.w, self.h);
+        self.clip = match r {
+            None => full,
+            Some(r) => {
+                let x0 = r.x.max(0); let y0 = r.y.max(0);
+                let x1 = r.right().min(self.w); let y1 = r.bottom().min(self.h);
+                Rect::new(x0, y0, (x1 - x0).max(0), (y1 - y0).max(0))
+            }
+        };
+    }
+
+    /// Source-over with coverage (0..=255), straight alpha on both sides.
+    #[inline]
+    pub fn blend(&mut self, x: i32, y: i32, c: Argb, cov: u32) {
+        if x < self.clip.x || y < self.clip.y || x >= self.clip.right() || y >= self.clip.bottom() { return; }
+        let i = (y * self.w + x) as usize;
+        let sa = ((c >> 24) * cov + 127) / 255;
+        if sa == 0 { return; }
+        if sa >= 255 { self.px[i] = c | 0xff00_0000; return; }
+        let d = self.px[i];
+        let da = d >> 24;
+        let inv = 255 - sa;
+        if da == 255 {
+            // opaque destination: the common case, no alpha division
+            let ch = |s: u32, dd: u32| (s * sa + dd * inv + 127) / 255;
+            self.px[i] = 0xff00_0000 | ch((c >> 16) & 255, (d >> 16) & 255) << 16 | ch((c >> 8) & 255, (d >> 8) & 255) << 8 | ch(c & 255, d & 255);
+            return;
+        }
+        let oa = sa + (da * inv + 127) / 255;
+        if oa == 0 { self.px[i] = 0; return; }
+        let ch = |s: u32, dd: u32| ((s * sa * 255 + dd * da * inv) / (oa * 255)).min(255);
+        let r = ch((c >> 16) & 255, (d >> 16) & 255);
+        let g = ch((c >> 8) & 255, (d >> 8) & 255);
+        let b = ch(c & 255, d & 255);
+        self.px[i] = oa << 24 | r << 16 | g << 8 | b;
+    }
+
+    pub fn fill_rect(&mut self, r: Rect, c: Argb) {
+        let x0 = r.x.max(self.clip.x); let y0 = r.y.max(self.clip.y);
+        let x1 = r.right().min(self.clip.right()); let y1 = r.bottom().min(self.clip.bottom());
+        if x0 >= x1 || y0 >= y1 { return; }
+        if c >> 24 == 255 {
+            for y in y0..y1 { let o = (y * self.w) as usize; self.px[o + x0 as usize..o + x1 as usize].fill(c); }
+        } else if c >> 24 == 0 {
+        } else {
+            for y in y0..y1 { for x in x0..x1 { self.blend(x, y, c, 255); } }
+        }
+    }
+
+    /// Overwrite (no blending): used to punch transparent holes for the video plane.
+    pub fn set_rect(&mut self, r: Rect, c: Argb) {
+        let x0 = r.x.max(self.clip.x); let y0 = r.y.max(self.clip.y);
+        let x1 = r.right().min(self.clip.right()); let y1 = r.bottom().min(self.clip.bottom());
+        for y in y0..y1.max(y0) { let o = (y * self.w) as usize; self.px[o + x0 as usize..o + x1.max(x0) as usize].fill(c); }
+    }
+
+    fn corner_cov(px: f32, py: f32, cx: f32, cy: f32, rad: f32) -> f32 {
+        let d = ((px - cx).powi(2) + (py - cy).powi(2)).sqrt();
+        (rad - d + 0.5).clamp(0.0, 1.0)
+    }
+
+    /// Coverage of pixel (x, y) inside a rounded rect, anti-aliased on the corners.
+    fn rr_cov(r: &Rect, rad: f32, x: i32, y: i32) -> f32 {
+        let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+        let (l, t, rr, b) = (r.x as f32, r.y as f32, r.right() as f32, r.bottom() as f32);
+        if px < l || py < t || px > rr || py > b { return 0.0; }
+        let cx = if px < l + rad { Some(l + rad) } else if px > rr - rad { Some(rr - rad) } else { None };
+        let cy = if py < t + rad { Some(t + rad) } else if py > b - rad { Some(b - rad) } else { None };
+        match (cx, cy) { (Some(cx), Some(cy)) => Self::corner_cov(px, py, cx, cy, rad), _ => 1.0 }
+    }
+
+    pub fn fill_round(&mut self, r: Rect, rad: i32, c: Argb) {
+        if rad <= 0 { return self.fill_rect(r, c); }
+        let rad = rad.min(r.w / 2).min(r.h / 2);
+        // body without corners as plain rects (fast path), corners per pixel
+        self.fill_rect(Rect::new(r.x + rad, r.y, r.w - 2 * rad, r.h), c);
+        self.fill_rect(Rect::new(r.x, r.y + rad, rad, r.h - 2 * rad), c);
+        self.fill_rect(Rect::new(r.right() - rad, r.y + rad, rad, r.h - 2 * rad), c);
+        let radf = rad as f32;
+        for (x0, y0) in [(r.x, r.y), (r.right() - rad, r.y), (r.x, r.bottom() - rad), (r.right() - rad, r.bottom() - rad)] {
+            for y in y0..y0 + rad { for x in x0..x0 + rad {
+                let cov = Self::rr_cov(&r, radf, x, y);
+                if cov > 0.0 { self.blend(x, y, c, (cov * 255.0) as u32); }
+            } }
+        }
+    }
+
+    /// Rounded outline of thickness t drawn inside r.
+    pub fn stroke_round(&mut self, r: Rect, rad: i32, t: i32, c: Argb) {
+        let inner = r.inset(t);
+        let (radf, irad) = (rad as f32, (rad - t).max(0) as f32);
+        for y in r.y..r.bottom() {
+            let edge_row = y < r.y + rad.max(t) || y >= r.bottom() - rad.max(t);
+            if edge_row {
+                for x in r.x..r.right() {
+                    let cov = Self::rr_cov(&r, radf, x, y) - Self::rr_cov(&inner, irad, x, y);
+                    if cov > 0.0 { self.blend(x, y, c, (cov * 255.0) as u32); }
+                }
+            } else {
+                for x in (r.x..r.x + t).chain(r.right() - t..r.right()) { self.blend(x, y, c, 255); }
+            }
+        }
+    }
+
+    pub fn fill_circle(&mut self, cx: i32, cy: i32, rad: i32, c: Argb) {
+        self.fill_round(Rect::new(cx - rad, cy - rad, rad * 2, rad * 2), rad, c);
+    }
+
+    /// Vertical gradient (used for the player OSD scrim).
+    pub fn fill_vgrad(&mut self, r: Rect, top: Argb, bottom: Argb) {
+        for y in r.y..r.bottom() {
+            let t = (y - r.y) as f32 / (r.h.max(1) as f32);
+            let lerp = |a: u32, b: u32| (a as f32 + (b as f32 - a as f32) * t) as u32;
+            let c = lerp(top >> 24, bottom >> 24) << 24 | lerp((top >> 16) & 255, (bottom >> 16) & 255) << 16 | lerp((top >> 8) & 255, (bottom >> 8) & 255) << 8 | lerp(top & 255, bottom & 255);
+            for x in r.x..r.right() { self.blend(x, y, c, 255); }
+        }
+    }
+
+    /// Alpha mask (glyph bitmap) tinted with c.
+    pub fn mask(&mut self, x: i32, y: i32, w: i32, h: i32, m: &[u8], c: Argb) {
+        for j in 0..h { for i in 0..w {
+            let cov = m[(j * w + i) as usize] as u32;
+            if cov > 0 { self.blend(x + i, y + j, c, cov); }
+        } }
+    }
+
+    /// RGBA bytes (for PNG).
+    pub fn rgba_bytes(&self) -> Vec<u8> {
+        let mut v = Vec::with_capacity(self.px.len() * 4);
+        for p in &self.px { v.extend_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, *p as u8, (p >> 24) as u8]); }
+        v
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn blend_over_transparent_keeps_colour() {
+        let mut c = Canvas::new(2, 1);
+        c.blend(0, 0, rgba(255, 0, 0, 128), 255);
+        let p = c.px[0];
+        assert_eq!(p >> 24, 128);
+        assert_eq!((p >> 16) & 255, 255);
+    }
+    #[test]
+    fn opaque_fill_and_clip() {
+        let mut c = Canvas::new(10, 10);
+        c.set_clip(Some(Rect::new(2, 2, 3, 3)));
+        c.fill_rect(Rect::new(0, 0, 10, 10), rgb(1, 2, 3));
+        c.set_clip(None);
+        assert_eq!(c.px.iter().filter(|p| **p != 0).count(), 9);
+    }
+    #[test]
+    fn round_rect_corners_are_soft() {
+        let mut c = Canvas::new(40, 40);
+        c.fill_round(Rect::new(0, 0, 40, 40), 12, rgb(255, 255, 255));
+        assert_eq!(c.px[0] >> 24, 0);
+        assert_eq!(c.px[20 * 40 + 20] >> 24, 255);
+        let edge = c.px[(3 * 40 + 3) as usize] >> 24;
+        assert!(edge < 255);
+    }
+}

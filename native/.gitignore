@@ -5,3 +5,8 @@ sysroot/
 testdata/
 *.ipk
 *.log
+sysroot
+testdata
+fonts/
+shots/
+*.png

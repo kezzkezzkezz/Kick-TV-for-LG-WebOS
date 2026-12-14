@@ -1,50 +1,106 @@
-# Kick TV native player (milestone N3)
+# Kick TV native app (milestone N1 on the N3 player)
 
-The native Rust player for rooted LG webOS 5 TVs. It has no JS, Python or Node. Give it a live Kick channel slug and it plays the channel full screen:
+The native Rust Kick app for rooted LG webOS 5 TVs. It has no JS, Python or Node. Version 0.4.0 adds the app shell and UI kit (N1) on top of the N3 player, plus player hardening:
 
-- **Channel lookup:** asks the boot daemon (`kick-daemon`, `POST http://127.0.0.1:8787/rpc/channel`) for the channel's playback URL.
-- **Stream:** fetches the HLS master playlist over rustls, picks the 1080p60 variant by default, and follows the live media playlist. It reloads about once per 2 s segment and fetches each new segment once, in order.
-- **Demux:** splits the MPEG-TS segments into H.264 access units and ADTS AAC, unwraps 33-bit PTS and re-bases the timeline after a discontinuity.
-- **Video:** sends H.264 to the TV's hardware decoder through `libNDL_directmedia` (`NDL_DirectVideoPlay`).
-- **Audio:** decodes AAC in software with symphonia, because NDL on webOS 5 takes no AAC. The 16-bit stereo PCM goes to `NDL_DirectAudioPlay` at the stream's rate (44.1 or 48 kHz).
-- **Pacing:** a feeder thread keeps NDL's audio buffer topped up against a wall clock. Once audio is playing, video follows the audio clock: played position = end of fed PCM minus NDL's buffered bytes.
-- **Screen:** an SDL2 window (the TV's own SDL 2.0.10 LG fork) shows a 5 s title OSD, then stays transparent over the video plane.
-- **Keys:** **OK** toggles a stats line, and **Back** (scancode 482) exits cleanly: NDL unload, SDL quit.
+- **UI (`ui/`, crate `kick-ui`):** the screens are drawn in software into one 1920x1080 ARGB canvas.
+  - The TV uploads the canvas to an SDL streaming texture with blending off, so transparent pixels show the video plane.
+  - The same pixels can be written to PNG on any machine (`uishot`), so the screenshots match the TV exactly.
+  - Text uses fontdue with the TV's own LG Smart UI fonts and DroidSansFallback for CJK. They are read at run time from `/usr/share/fonts` (or `KICK_FONTS`) and never packed or committed. Emoji are dropped because the TV has no colour emoji font.
+- **Screens (fake data until N2):** a sidebar with Following, Browse, Categories and Search, plus a Channel page, the player overlay and an exit dialog.
+  - **Following:** live and offline sections.
+  - **Browse:** category chips and a 4-column grid.
+  - **Categories:** a 6-column grid of tiles.
+  - **Search:** an on-screen keyboard plus results. Digits come from the number keys; RED deletes.
+  - **Channel page:** Watch, and Follow/Unfollow with a toast.
+  - **Player overlay:** OSD, stats (OK), loading, error.
+  - **Focus engine:** section-aware rows (`focus.rs`).
+  - **Back:** content goes to the sidebar, then the sidebar goes to Following, then Following opens the exit dialog. EXIT exits.
+- **Deep link:** `{"slug":"<channel>"}` in the launch params opens the player straight away, as in N3.
+- **Faster start:** the decoder (`NDL_DirectMediaInit`/`Load`, about 1.8 s on the TV) now loads on its own thread at session start, in parallel with the daemon lookup, the playlists and the first segment.
+  - The load is guessed as the variant size and the last audio rate (`/tmp/kickplayer.rate`, default 48 kHz). If the guess is wrong, the decoder reloads.
+  - For deep links the network starts before SDL init.
+  - `start_back` is now 2 segments (was 3).
+  - `--preload 0` restores the old order, for A/B timing.
+- **Resolution / rate change:** the demuxer reads the SPS on every keyframe (`h264.rs`). When the picture size or the PCM rate changes, the pacer asks the sink to reload the decoder, then re-anchors the timeline on that keyframe (`Stats.reloads`).
+- **Suspend / resume:** SDL app events (0x103-0x106) and window HIDDEN/MINIMIZED/SHOWN/RESTORED map to suspend/resume (`life.rs`). FOCUS_LOST alone is ignored.
+  - Suspend stops the session and unloads NDL.
+  - Resume restarts the same channel at the live edge if the player is still open.
+  - All window/app events are logged raw, so the offsets can be checked on the TV.
+- **Sessions (`session.rs`):** each play is a session: sink preload, then the network, then the pacer. Stopping it (Back, suspend, a new channel) joins it and unloads the decoder.
 
 ## Layout
 
 | Path | What |
 |---|---|
-| `player/` | the `kickplayer` crate (`src/hls.rs` playlists + fetch loop, `ts.rs` demuxer, `aac.rs` decoder, `player.rs` pipeline + pacer, `tv.rs` SDL/NDL front end, `main.rs` config, metrics, headless mode) |
+| `Cargo.toml` | workspace (`player`, `ui`, `ipkpack`), release profile |
+| `ui/` | `kick-ui`: `canvas.rs` (ARGB canvas, rounded rects, gradients, alpha masks), `text.rs` (fontdue glyph cache, fallback, ellipsis, wrap), `theme.rs`, `data.rs` (models + fake data), `focus.rs`, `app.rs` (state, keys, Back/Exit), `render.rs` (all screens), `bin/uishot.rs` (PNG screenshots and `--bench`) |
+| `player/` | the `kickplayer` crate: `hls.rs`, `ts.rs`, `h264.rs` (SPS size), `aac.rs`, `player.rs` (pipeline, pacer, `Sink::ensure`), `session.rs`, `life.rs`, `tv.rs` (SDL texture shell, keys, lifecycle, async NDL sink), `main.rs` (config, metrics, headless) |
 | `player/webos/appinfo.json` | test app id `com.tvcontrol.nativeplayer` (`type: native`) |
-| `ipkpack/` | small Rust IPK packer (replaces the spike's Python packer); it adds `usr/palm/packages/<id>/packageinfo.json`, without which webOS rejects the IPK |
+| `ipkpack/` | small Rust IPK packer |
 | `scripts/build.sh` | builds the TV binary and the IPK |
+| `scripts/livesim.py`, `scripts/livesim-gen.sh` | local "live" HLS simulator (1080p then 720p, ffmpeg test pattern) for headless tests without tokens |
 
-Not in git: `sysroot/` (the TV's own `libSDL2`, `libSDL2_ttf` and `libNDL_directmedia`, copied from the TV's `/usr/lib` for linking), `testdata/seg.ts` (one live Kick segment for the demux/decode tests, which skip if it's absent), icons, and any build output.
+Not in git: `sysroot/` (the TV's `libSDL2`, `libSDL2_ttf` and `libNDL_directmedia` for linking), `testdata/seg.ts` (tests skip without it), the TV fonts, icons, screenshots and any build output.
 
-## Build
-
-The TV is ARMv7 with the **soft-float ABI** (`/lib/ld-linux.so.3`) and glibc 2.28. You need rustc 1.100 stable, `cargo-zigbuild` and zig 0.17.1 (`pip install ziglang`).
+## Build and test
 
     rustup target add armv7-unknown-linux-gnueabi
-    ./scripts/build.sh            # -> pkg/com.tvcontrol.nativeplayer_<ver>_arm.ipk
+    ./scripts/build.sh                                   # -> pkg/com.tvcontrol.nativeplayer_<ver>_arm.ipk
+    cargo test --workspace --no-default-features         # 31 tests: canvas, text, focus, app, h264, life, pacer reload, demux, aac, hls
+    KICK_FONTS=/path/to/lg-fonts cargo run --release -p kick-ui --features shot --bin uishot -- shots/ --video-bg frame.jpg
+    KICK_FONTS=/path/to/lg-fonts cargo run --release -p kick-ui --features shot --bin uishot -- --bench 20
 
-The build passes `RUSTFLAGS="-C target-feature=-soft-float,+vfp4,+neon,+thumb2 -C target-cpu=cortex-a55"` so it uses hardware floating point but keeps the soft-float calling convention. AAC decode is about 7x faster that way.
+Headless start-up check against the simulator (no TV, no tokens):
 
-Desktop tests and a headless run don't need the TV libraries:
+    scripts/livesim-gen.sh /tmp/livesim && DELAY=0.6 python3 scripts/livesim.py 8899 /tmp/livesim &
+    echo http://127.0.0.1:8899/master.m3u8 > /tmp/url.txt
+    cargo run --release --no-default-features -p kickplayer -- --headless --url-file /tmp/url.txt --runsecs 36 [--preload 0]
 
-    cd player && cargo test --no-default-features
-    cargo run --release --no-default-features -- --headless --url-file pb.txt --runsecs 60
+## N1 results on the box (14 Dec 2026)
 
-## Run on the TV
+- **Tests:** 31 unit tests pass: 15 in `kick-ui` and 16 in `kickplayer`. The player tests include a mock-sink test: 1080p then a 720p keyframe gives exactly one reload, and pts restart at 0 on the new keyframe. There is also a failed-load test.
+- **Headless, simulator, 0.6 s per request:**
+  - With preload: first keyframe fed at **+1.81 s** after session start.
+  - With `--preload 0` (the N3 order): **+3.61 s**.
+  - A 1080p to 720p switch at 18 s: detected from the SPS, reloaded (simulated 1.8 s), re-anchored, no stalls, A/V -10 ms.
+- **UI render (x86 box):**
+  - 2-8 ms per full frame warm.
+  - Exit dialog (full-screen scrim): 16 ms.
+  - First frame with a cold glyph cache: 330 ms, plus 270 ms font load.
+  - TV numbers are in the test plan.
+- **TV build:** compiles for `armv7-unknown-linux-gnueabi.2.28` (2.3 MB stripped). Not run on the TV in this milestone.
 
-    luna-send -n 8 -f luna://com.webos.appInstallService/dev/install '{"id":"com.tvcontrol.nativeplayer","ipkUrl":"/tmp/np.ipk","subscribe":true}'
-    luna-send -n 1 -f luna://com.webos.applicationManager/launch '{"id":"com.tvcontrol.nativeplayer","params":{"slug":"<channel>"}}'
-    luna-send -n 3 -f luna://com.webos.appInstallService/dev/remove '{"id":"com.tvcontrol.nativeplayer","subscribe":true}'
+## On-TV test plan (next session; nothing below was run yet)
 
-- **Logs:** `/tmp/kickplayer.log` gets one `STAT` line every 5 s and a `SUMMARY` block on exit. The playback URL's token is never logged.
-- **Tuning:** an optional `tune` file in the app folder takes `key=value` lines: `height`, `start_back`, `alead_ms`, `vlead_ms`, `vclock=wall|audio`, `runsecs` (an auto-exit safety net for tests) and `slug`.
-- **Headless:** `kickplayer --headless --slug <channel>` runs the network, demux, decode and pacing parts from a root shell without touching the screen.
+Before starting:
+
+- Record the foreground app and input: `luna-send -n 1 -f luna://com.webos.applicationManager/getForegroundAppInfo '{}'`.
+- Note that `com.tvcontrol.kick` and `kick-daemon` are healthy.
+- Install the 0.4.0 IPK with `dev/install` as in N3.
+
+1. **UI bench, offscreen, no screen change.** Copy the ARM `uishot` to `/tmp`, then run `KICK_FONTS=/usr/share/fonts /tmp/uishot --bench 10` and `/tmp/uishot /tmp/shots`.
+   - Want: warm frames under 60 ms, and the exit dialog under 150 ms. If slower, add dirty-rect updates.
+   - Compare the PNGs with the box shots for font and fallback rendering.
+2. **Cold launch to Following.** Launch without params. Check `first UI frame` and `fonts loaded` in `/tmp/kickplayer.log`, and the `ui frames … avg/max` line on exit.
+   - Want: UI on screen within 1.5 s of launch, and key-to-redraw under 100 ms.
+3. **Navigation.** Walk every screen. Then Back, Back, Back to the exit dialog, choose Cancel, then Exit.
+   - Press the EXIT key and read its scancode/sym from the log. The mapping is a placeholder until it's confirmed.
+4. **Start-up time, 5 launches per mode, live 1080p channel.**
+   - Launch with `{"slug":"<live channel>"}`, then with `{"slug":"…","preload":0}`.
+   - Read the SUMMARY marks: `process start`, `window ready`, `NDL preload start`, `NDL loaded`, `master playlist`, `first keyframe fed`, `NDL playing (first frame)`.
+   - Want: preload at or under 3.0 s from process start to `NDL playing` (N3 was 5.7 s), and preload clearly faster than the A/B.
+   - Check that NDL init/load on the loader thread followed by feeding from the session thread gives no NDL errors.
+5. **Audio-rate guess.** Play a 44.1 kHz channel after a 48 kHz one. Expect one `preloaded … reloading` line, then a correct guess on the next launch.
+6. **Resolution change.** Use a channel whose encoder restarts, or force variant changes with `height=720` and then `1080` in `tune`.
+   - Want: a `format change` line, `decoder reloaded, timeline re-anchored`, picture and aspect right afterwards, A/V within ±60 ms, and `reloads` visible in the stats.
+7. **Suspend and resume while playing.** Do each of these: Home button and back via the home bar, input switch and back, and screen off/on (Quick Start+ standby).
+   - In the log, confirm which events arrive (`event type=0x… window_event=…`) and that byte 12 is the window event id. Expect `suspend: stopping … unloading`, then `resume: restarting …`.
+   - Want: no audio while in the background, and video back within about 3 s of resume.
+   - If webOS kills the app in the background instead, note it. The deep-link param brings it back.
+8. **Back from the player.** Want: NDL unloaded within 1 s and the Channel page shown. Then play a second channel and check there is no leak (`VmRSS` in STAT).
+9. **Soak, 3 h or more, on one live channel.** Watch STAT for stalls, `reloads`, A/V drift, RSS growth and CPU. Do one suspend/resume in the middle.
+
+Afterwards: uninstall the test app (`dev/remove`), keep the IPK on the PC, restore the recorded foreground app, and check auto updates are still off and Quick Start+ is still on.
 
 ## N3 results (LG webOS 5.6.0, 14 Dec 2026, channel rayj 1080p60, 48 kHz AAC)
 
@@ -65,6 +121,5 @@ The A/V offset is estimated inside the pipeline from NDL's audio buffer level an
 
 ## Next
 
-- **Start-up:** call `NDL_DirectMediaInit`/`Load` in parallel with the network work. The rate is known from the first ADTS header, about 1 s in. Starting at the live edge (`start_back=1`) would also help. Together these should get first frame to about 3 s.
-- **N4:** browse and following UI (SDL + TTF) on top of the daemon's `browse`/`channel`/`getState`, with launch-to-play from the home bar.
-- Adaptive variant switching on stalls, and chat overlay later.
+- **N2:** real data from the daemon (`browse`, `channel`, `getState`, following) in place of `data::fake()`, thumbnails (JPEG decode and cache), and launch-to-play from the home bar.
+- Dirty-rect texture updates if the TV bench needs them, adaptive variant switching on stalls, and chat overlay later.

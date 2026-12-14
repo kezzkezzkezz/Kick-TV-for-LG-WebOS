@@ -1,0 +1,353 @@
+//! Draws App state into the canvas at 1920x1080.
+use crate::app::{App, Layer, Nav, CARD_COLS, CAT_COLS, KB_COLS, KB_KEYS, NAVS};
+use crate::canvas::{rgba, with_alpha, Argb, Canvas, Rect};
+use crate::data::{fmt_count, Stream};
+use crate::focus::scroll_row;
+use crate::text::{Fonts, Weight};
+use crate::theme::*;
+
+const GAP: i32 = 32;
+const CARD_W: i32 = (CONTENT_W - GAP * (CARD_COLS as i32 - 1)) / CARD_COLS as i32;
+const THUMB_H: i32 = CARD_W * 9 / 16;
+const CARD_H: i32 = THUMB_H + 112;
+const ROW_PITCH: i32 = CARD_H + 36;
+
+pub fn render(app: &App, cv: &mut Canvas, f: &mut Fonts) {
+    match app.top() {
+        Some(Layer::Player(slug)) => { cv.clear(0); player(app, cv, f, slug); }
+        Some(Layer::Channel(slug)) => { cv.clear(BG); channel(app, cv, f, slug); }
+        None => {
+            cv.clear(BG);
+            sidebar(app, cv, f);
+            cv.set_clip(Some(Rect::new(SIDEBAR_W, 0, W - SIDEBAR_W, H)));
+            match app.nav {
+                Nav::Following => following(app, cv, f),
+                Nav::Browse => browse(app, cv, f),
+                Nav::Categories => categories(app, cv, f),
+                Nav::Search => search(app, cv, f),
+            }
+            cv.set_clip(None);
+        }
+    }
+    if let Some(i) = app.dialog { dialog(cv, f, i); }
+    if let Some((t, _)) = &app.toast { toast(cv, f, t); }
+}
+
+fn focus_ring(cv: &mut Canvas, r: Rect, rad: i32) { cv.stroke_round(Rect::new(r.x - 8, r.y - 8, r.w + 16, r.h + 16), rad + 8, FOCUS_T, GREEN); }
+
+fn header(cv: &mut Canvas, f: &mut Fonts, title: &str, sub: &str) {
+    let w = f.draw(cv, CONTENT_X, 56, title, Weight::SemiBold, 52, TEXT);
+    if !sub.is_empty() { f.draw(cv, CONTENT_X + w + 24, 70, sub, Weight::Regular, 26, TEXT2); }
+}
+
+fn sidebar(app: &App, cv: &mut Canvas, f: &mut Fonts) {
+    cv.fill_rect(Rect::new(0, 0, SIDEBAR_W, H), SIDEBAR);
+    cv.fill_rect(Rect::new(SIDEBAR_W - 1, 0, 1, H), SIDEBAR_RULE);
+    // wordmark
+    cv.fill_round(Rect::new(48, 52, 132, 58), 10, rgba(0x14, 0x17, 0x19, 255));
+    f.draw(cv, 62, 52, "KICK", Weight::Bold, 44, GREEN);
+    for (i, n) in NAVS.iter().enumerate() {
+        let y = 200 + i as i32 * 86;
+        let r = Rect::new(32, y, SIDEBAR_W - 64, 68);
+        let selected = *n == app.nav;
+        let focused = app.side && app.side_idx == i && app.top().is_none();
+        if focused { cv.fill_round(r, 12, CARD_HI); }
+        if selected { cv.fill_round(Rect::new(r.x + 14, y + 22, 6, 24), 3, GREEN); }
+        f.draw(cv, r.x + 40, y + 13, n.label(), if selected { Weight::SemiBold } else { Weight::Regular }, 32, if selected || focused { TEXT } else { TEXT2 });
+        if focused { focus_ring(cv, r, 12); }
+    }
+    let who = app.data.signed_in.clone().map(|u| format!("Signed in as {u}")).unwrap_or_else(|| "Not signed in".into());
+    f.draw(cv, 48, H - 84, &who, Weight::Regular, 24, TEXT3);
+}
+
+/// Thumbnail placeholder until N2 loads real thumbnails: tinted panel with the channel's initial.
+fn thumb(cv: &mut Canvas, f: &mut Fonts, r: Rect, s: &Stream, rad: i32) {
+    let base = if s.live { tint(&s.slug) } else { rgba(0x20, 0x23, 0x27, 255) };
+    cv.fill_round(r, rad, base);
+    cv.set_clip(Some(Rect::new(r.x.max(SIDEBAR_W * 0), r.y, r.w, r.h)));
+    cv.fill_vgrad(Rect::new(r.x, r.y + r.h / 2, r.w, r.h / 2), rgba(0, 0, 0, 0), rgba(0, 0, 0, 110));
+    cv.set_clip(None);
+    let init: String = s.name.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default();
+    if s.live {
+        let size = (r.h as f32 * 0.55) as u16;
+        let w = f.measure(&init, Weight::Bold, size);
+        f.draw(cv, r.x + (r.w - w) / 2, r.y + (r.h - f.line_h(size)) / 2, &init, Weight::Bold, size, rgba(255, 255, 255, 46));
+        let lw = f.measure("LIVE", Weight::Bold, 20) + 20;
+        cv.fill_round(Rect::new(r.x + 14, r.y + 14, lw, 32), 6, LIVE);
+        f.draw(cv, r.x + 24, r.y + 15, "LIVE", Weight::Bold, 20, TEXT);
+        let vt = format!("{} viewers", fmt_count(s.viewers));
+        let vw = f.measure(&vt, Weight::SemiBold, 20) + 20;
+        cv.fill_round(Rect::new(r.x + 14, r.bottom() - 46, vw, 32), 6, rgba(0, 0, 0, 170));
+        f.draw(cv, r.x + 24, r.bottom() - 45, &vt, Weight::SemiBold, 20, TEXT);
+    } else {
+        let rad = (r.h / 4).min(56);
+        cv.fill_circle(r.x + r.w / 2, r.y + r.h / 2, rad, rgba(0x33, 0x37, 0x3c, 255));
+        let size = (rad as f32 * 0.9) as u16;
+        let w = f.measure(&init, Weight::SemiBold, size);
+        f.draw(cv, r.x + (r.w - w) / 2, r.y + r.h / 2 - f.line_h(size) / 2, &init, Weight::SemiBold, size, TEXT2);
+    }
+}
+
+fn card(cv: &mut Canvas, f: &mut Fonts, x: i32, y: i32, s: &Stream, focused: bool) {
+    let r = Rect::new(x, y, CARD_W, CARD_H);
+    if y > H || y + CARD_H < 0 { return; }
+    cv.fill_round(r, RADIUS, CARD);
+    thumb(cv, f, Rect::new(x, y, CARD_W, THUMB_H), s, RADIUS);
+    let tx = x + 20; let tw = CARD_W - 40;
+    if s.live {
+        f.draw_fit(cv, tx, y + THUMB_H + 16, &s.title, Weight::SemiBold, 26, tw, TEXT);
+        f.draw_fit(cv, tx, y + THUMB_H + 56, &format!("{}  ·  {}", s.name, s.category), Weight::Regular, 22, tw, TEXT2);
+    } else {
+        f.draw_fit(cv, tx, y + THUMB_H + 16, &s.name, Weight::SemiBold, 26, tw, TEXT);
+        f.draw(cv, tx, y + THUMB_H + 56, "Offline", Weight::Regular, 22, TEXT3);
+    }
+    if focused { focus_ring(cv, r, RADIUS); }
+}
+
+fn following(app: &App, cv: &mut Canvas, f: &mut Fonts) {
+    let (items, rows, cols, nlive) = app.following_layout();
+    header(cv, f, "Following", &format!("{} live  ·  {} followed", nlive, items.len()));
+    if items.is_empty() {
+        f.draw(cv, CONTENT_X, 200, "Follow channels from Browse or Search and they show up here.", Weight::Regular, 30, TEXT2);
+        return;
+    }
+    let focus = app.fol_idx.min(items.len() - 1);
+    let live_rows = if nlive == 0 { 0 } else { (nlive + CARD_COLS - 1) / CARD_COLS };
+    // y of each row, with a section label above each section
+    let row_y = |row: usize| -> i32 {
+        let mut y = 230 + row as i32 * ROW_PITCH;
+        if row >= live_rows && nlive > 0 { y += 70; }
+        y
+    };
+    let fr = rows[focus];
+    let scroll = (row_y(fr) + CARD_H - (H - 60)).max(0);
+    let offy = -scroll;
+    if nlive > 0 {
+        let w = f.draw(cv, CONTENT_X, 160 + offy, "Live now", Weight::SemiBold, 30, TEXT);
+        f.draw(cv, CONTENT_X + w + 14, 160 + offy, &nlive.to_string(), Weight::SemiBold, 30, GREEN);
+    } else {
+        f.draw(cv, CONTENT_X, 160 + offy, "Nobody you follow is live right now.", Weight::Regular, 30, TEXT2);
+    }
+    if items.len() > nlive {
+        let y = row_y(live_rows) - 70 + offy;
+        let w = f.draw(cv, CONTENT_X, y, "Offline", Weight::SemiBold, 30, TEXT);
+        f.draw(cv, CONTENT_X + w + 14, y, &(items.len() - nlive).to_string(), Weight::SemiBold, 30, TEXT3);
+    }
+    for (i, s) in items.iter().enumerate() {
+        card(cv, f, CONTENT_X + cols[i] as i32 * (CARD_W + GAP), row_y(rows[i]) + offy, s, !app.side && i == focus);
+    }
+}
+
+fn browse(app: &App, cv: &mut Canvas, f: &mut Fonts) {
+    let items = app.browse_items();
+    let total: u32 = items.iter().map(|s| s.viewers).sum();
+    header(cv, f, "Browse", &format!("{} live  ·  {} watching", items.len(), fmt_count(total)));
+    let mut x = CONTENT_X;
+    for (i, c) in app.chips().iter().enumerate() {
+        let w = f.measure(c, Weight::SemiBold, 26) + 52;
+        let r = Rect::new(x, 160, w, 60);
+        let sel = i == app.br_chip;
+        cv.fill_round(r, 30, if sel { GREEN } else { CARD });
+        f.draw(cv, x + 26, 172, c, Weight::SemiBold, 26, if sel { GREEN_INK } else { TEXT });
+        if app.br_in_chips && !app.side && sel { focus_ring(cv, r, 30); }
+        x += w + 16;
+    }
+    let focus = app.br_idx.min(items.len().saturating_sub(1));
+    let first = scroll_row(0, focus / CARD_COLS, 2).max(if focus / CARD_COLS >= 2 { focus / CARD_COLS - 1 } else { 0 });
+    for (i, s) in items.iter().enumerate() {
+        let row = (i / CARD_COLS) as i32 - first as i32;
+        card(cv, f, CONTENT_X + (i % CARD_COLS) as i32 * (CARD_W + GAP), 268 + row * ROW_PITCH, s, !app.side && !app.br_in_chips && i == focus);
+    }
+}
+
+fn categories(app: &App, cv: &mut Canvas, f: &mut Fonts) {
+    header(cv, f, "Categories", &format!("{} categories", app.data.categories.len()));
+    let gap = 28;
+    let w = (CONTENT_W - gap * (CAT_COLS as i32 - 1)) / CAT_COLS as i32;
+    let h = w * 4 / 3;
+    let pitch = h + 110;
+    let frow = app.cat_idx / CAT_COLS;
+    let first = if frow >= 1 { frow - 1 + if frow >= 2 { 0 } else { 0 } } else { 0 };
+    let first = first.min(frow);
+    for (i, c) in app.data.categories.iter().enumerate() {
+        let row = (i / CAT_COLS) as i32 - first as i32;
+        let x = CONTENT_X + (i % CAT_COLS) as i32 * (w + gap);
+        let y = 170 + row * pitch;
+        if y > H || y + h < 0 { continue; }
+        let r = Rect::new(x, y, w, h);
+        cv.fill_round(r, RADIUS, tint(&c.slug));
+        cv.fill_vgrad(Rect::new(x, y + h / 3, w, h - h / 3 - RADIUS), rgba(0, 0, 0, 0), rgba(0, 0, 0, 140));
+        let lines = f.wrap(&c.name, Weight::Bold, 34, w - 36, 3);
+        let lh = f.line_h(34);
+        for (k, l) in lines.iter().enumerate() {
+            f.draw(cv, x + 18, y + h - 22 - lh * (lines.len() - k) as i32, l, Weight::Bold, 34, TEXT);
+        }
+        f.draw(cv, x, y + h + 12, &format!("{} viewers", fmt_count(c.viewers)), Weight::Regular, 22, TEXT2);
+        if !app.side && i == app.cat_idx { focus_ring(cv, r, RADIUS); }
+    }
+}
+
+fn search(app: &App, cv: &mut Canvas, f: &mut Fonts) {
+    header(cv, f, "Search", "");
+    let qb = Rect::new(CONTENT_X, 160, 672, 76);
+    cv.fill_round(qb, 12, CARD);
+    if app.query.is_empty() {
+        f.draw(cv, qb.x + 26, qb.y + 18, "Type a channel name", Weight::Regular, 30, TEXT3);
+    } else {
+        let w = f.draw_fit(cv, qb.x + 26, qb.y + 18, &app.query, Weight::SemiBold, 30, qb.w - 60, TEXT);
+        cv.fill_rect(Rect::new(qb.x + 30 + w, qb.y + 20, 3, 38), GREEN);
+    }
+    let (kw, kh, kg) = (88, 76, 10);
+    for (i, k) in KB_KEYS.iter().enumerate() {
+        let (r, c) = ((i / KB_COLS) as i32, (i % KB_COLS) as i32);
+        let rect = Rect::new(CONTENT_X + c * (kw + kg), 268 + r * (kh + kg), kw, kh);
+        let focused = !app.side && !app.in_results && app.kb_idx == i;
+        cv.fill_round(rect, 10, if focused { CARD_HI } else { CARD });
+        let label = match *k { "space" => "Space", "del" => "Del", "clear" => "Clear", s => s };
+        let size = if label.len() > 1 { 22 } else { 32 };
+        let w = f.measure(label, Weight::SemiBold, size);
+        f.draw(cv, rect.x + (kw - w) / 2, rect.y + (kh - f.line_h(size)) / 2, label, Weight::SemiBold, size, TEXT);
+        if focused { focus_ring(cv, rect, 10); }
+    }
+    f.draw(cv, CONTENT_X, 268 + 6 * (kh + kg) + 10, "Red key: delete   ·   number keys type digits", Weight::Regular, 22, TEXT3);
+    let rx = CONTENT_X + KB_COLS as i32 * (kw + kg) + 64;
+    let rw = W - PAD - rx;
+    let res = app.results();
+    if app.query.trim().is_empty() {
+        f.draw(cv, rx, 172, "Results appear as you type", Weight::Regular, 28, TEXT3);
+        return;
+    }
+    let lbl = format!("{} result{}", res.len(), if res.len() == 1 { "" } else { "s" });
+    f.draw(cv, rx, 172, &lbl, Weight::SemiBold, 28, TEXT2);
+    if res.is_empty() { f.draw(cv, rx, 230, "No channels match. Kick search arrives with N2.", Weight::Regular, 26, TEXT3); }
+    for (i, s) in res.iter().take(7).enumerate() {
+        let r = Rect::new(rx, 236 + i as i32 * 112, rw, 96);
+        let focused = !app.side && app.in_results && app.res_idx == i;
+        cv.fill_round(r, 12, if focused { CARD_HI } else { CARD });
+        cv.fill_circle(r.x + 54, r.y + 48, 30, if s.live { tint(&s.slug) } else { rgba(0x33, 0x37, 0x3c, 255) });
+        let init: String = s.name.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default();
+        let iw = f.measure(&init, Weight::SemiBold, 28);
+        f.draw(cv, r.x + 54 - iw / 2, r.y + 48 - f.line_h(28) / 2, &init, Weight::SemiBold, 28, TEXT);
+        f.draw(cv, r.x + 104, r.y + 12, &s.name, Weight::SemiBold, 28, TEXT);
+        let sub = if s.live { format!("{}  ·  {}", s.category, s.title) } else { format!("Offline  ·  {} followers", fmt_count(s.followers)) };
+        f.draw_fit(cv, r.x + 104, r.y + 52, &sub, Weight::Regular, 22, r.w - 230, TEXT2);
+        if s.live {
+            cv.fill_round(Rect::new(r.right() - 100, r.y + 32, 76, 32), 6, LIVE);
+            f.draw(cv, r.right() - 90, r.y + 33, "LIVE", Weight::Bold, 20, TEXT);
+        }
+        if focused { focus_ring(cv, r, 12); }
+    }
+}
+
+fn badge_live(cv: &mut Canvas, f: &mut Fonts, x: i32, y: i32) -> i32 {
+    let w = f.measure("LIVE", Weight::Bold, 22) + 24;
+    cv.fill_round(Rect::new(x, y, w, 36), 6, LIVE);
+    f.draw(cv, x + 12, y + 2, "LIVE", Weight::Bold, 22, TEXT);
+    w
+}
+
+fn button(cv: &mut Canvas, f: &mut Fonts, x: i32, y: i32, label: &str, primary: bool, focused: bool) -> i32 {
+    let w = f.measure(label, Weight::SemiBold, 30) + 80;
+    let r = Rect::new(x, y, w.max(220), 76);
+    cv.fill_round(r, 12, if primary { GREEN } else { CARD_HI });
+    let tw = f.measure(label, Weight::SemiBold, 30);
+    f.draw(cv, r.x + (r.w - tw) / 2, y + 18, label, Weight::SemiBold, 30, if primary { GREEN_INK } else { TEXT });
+    if focused { focus_ring(cv, r, 12); }
+    r.w
+}
+
+fn channel(app: &App, cv: &mut Canvas, f: &mut Fonts, slug: &str) {
+    let Some(s) = app.data.find(slug).cloned() else {
+        f.draw(cv, 120, 120, "Channel not found", Weight::SemiBold, 44, TEXT);
+        return;
+    };
+    let pv = Rect::new(96, 112, 1056, 594);
+    thumb(cv, f, pv, &s, 18);
+    let x = pv.right() + 72;
+    let cw = W - x - 96;
+    cv.fill_circle(x + 48, 160, 48, tint(&s.slug));
+    let init: String = s.name.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default();
+    let iw = f.measure(&init, Weight::Bold, 44);
+    f.draw(cv, x + 48 - iw / 2, 160 - f.line_h(44) / 2, &init, Weight::Bold, 44, TEXT);
+    f.draw_fit(cv, x + 120, 112, &s.name, Weight::Bold, 48, cw - 120, TEXT);
+    f.draw(cv, x + 120, 176, &format!("{} followers", fmt_count(s.followers)), Weight::Regular, 26, TEXT2);
+    let mut y = 262;
+    if s.live {
+        let bw = badge_live(cv, f, x, y);
+        f.draw(cv, x + bw + 18, y + 2, &format!("{} viewers  ·  live for {}", fmt_count(s.viewers), s.uptime), Weight::SemiBold, 26, TEXT);
+        y += 66;
+        for l in f.wrap(&s.title, Weight::SemiBold, 34, cw, 3) { f.draw(cv, x, y, &l, Weight::SemiBold, 34, TEXT); y += f.line_h(34); }
+        y += 12;
+        f.draw(cv, x, y, &s.category, Weight::Regular, 28, GREEN);
+    } else {
+        f.draw(cv, x, y, "Offline", Weight::SemiBold, 34, TEXT2);
+        y += 56;
+        f.draw(cv, x, y, "We'll show it in Following when it goes live.", Weight::Regular, 28, TEXT3);
+    }
+    let following = app.data.following.iter().any(|f| f.slug == slug);
+    let by = pv.bottom() - 76;
+    let mut bx = x;
+    if s.live { bx += button(cv, f, bx, by, "Watch", true, app.ch_btn == 0) + 24; }
+    let fi = if s.live { 1 } else { 0 };
+    button(cv, f, bx, by, if following { "Following" } else { "Follow" }, false, app.ch_btn == fi);
+    f.draw(cv, 96, H - 110, "OK to select   ·   Back to return", Weight::Regular, 24, TEXT3);
+}
+
+fn player(app: &App, cv: &mut Canvas, f: &mut Fonts, slug: &str) {
+    let s = app.data.find(slug).cloned();
+    let name = s.as_ref().map(|s| s.name.clone()).unwrap_or_else(|| slug.to_string());
+    // No video yet (or none coming): opaque background, so the TV doesn't show an empty video plane.
+    if app.player.loading || app.player.error.is_some() { cv.fill_rect(Rect::new(0, 0, W, H), BG); }
+    if let Some(e) = &app.player.error {
+        let r = Rect::new((W - 900) / 2, (H - 260) / 2, 900, 260);
+        cv.fill_round(r, 20, with_alpha(CARD, 240));
+        f.draw(cv, r.x + 48, r.y + 44, &format!("Can't play {name}"), Weight::SemiBold, 40, TEXT);
+        for (k, l) in f.wrap(e, Weight::Regular, 28, r.w - 96, 2).iter().enumerate() { f.draw(cv, r.x + 48, r.y + 110 + k as i32 * 36, l, Weight::Regular, 28, TEXT2); }
+        f.draw(cv, r.x + 48, r.bottom() - 60, "Back to return", Weight::Regular, 24, TEXT3);
+        return;
+    }
+    if app.player.loading {
+        let t = "Loading…";
+        let w = f.measure(t, Weight::SemiBold, 34);
+        cv.fill_round(Rect::new((W - w) / 2 - 40, H / 2 - 44, w + 80, 88), 44, rgba(0, 0, 0, 150));
+        f.draw(cv, (W - w) / 2, H / 2 - 22, t, Weight::SemiBold, 34, TEXT);
+    }
+    if app.osd_visible() {
+        cv.fill_vgrad(Rect::new(0, H - 300, W, 300), rgba(0, 0, 0, 0), rgba(0, 0, 0, 215));
+        cv.fill_round(Rect::new(96, H - 196, 8, 60), 4, GREEN);
+        let w = f.draw(cv, 128, H - 200, &name, Weight::Bold, 46, TEXT);
+        let bw = badge_live(cv, f, 128 + w + 24, H - 190);
+        if let Some(s) = &s { f.draw(cv, 128 + w + 24 + bw + 16, H - 188, &format!("{} viewers", fmt_count(s.viewers)), Weight::SemiBold, 26, TEXT2); }
+        let title = s.as_ref().map(|s| s.title.clone()).unwrap_or_default();
+        f.draw_fit(cv, 128, H - 130, &title, Weight::Regular, 30, W - 256, TEXT);
+        f.draw_fit(cv, 128, H - 84, &app.player.status, Weight::Regular, 24, W - 256, TEXT2);
+    }
+    if app.player.show_stats {
+        if let Some(st) = &app.player.stats {
+            let w = f.measure(st, Weight::Regular, 26).min(W - 160) + 48;
+            cv.fill_round(Rect::new(64, 56, w, 60), 10, rgba(0, 0, 0, 170));
+            f.draw_fit(cv, 88, 68, st, Weight::Regular, 26, W - 200, TEXT);
+        }
+    }
+}
+
+fn dialog(cv: &mut Canvas, f: &mut Fonts, focus: usize) {
+    cv.fill_rect(Rect::new(0, 0, W, H), SCRIM);
+    let r = Rect::new((W - 820) / 2, (H - 380) / 2, 820, 380);
+    cv.fill_round(r, 22, CARD);
+    f.draw(cv, r.x + 56, r.y + 52, "Exit Kick?", Weight::Bold, 48, TEXT);
+    f.draw(cv, r.x + 56, r.y + 130, "You can open it again from the home bar.", Weight::Regular, 28, TEXT2);
+    let by = r.bottom() - 120;
+    let w = button(cv, f, r.x + 56, by, "Cancel", false, focus == 0);
+    button(cv, f, r.x + 56 + w + 24, by, "Exit", focus == 1, focus == 1);
+}
+
+fn toast(cv: &mut Canvas, f: &mut Fonts, t: &str) {
+    let w = f.measure(t, Weight::SemiBold, 28) + 72;
+    let r = Rect::new((W - w) / 2, H - 150, w, 72);
+    cv.fill_round(r, 36, rgba(0x22, 0x26, 0x2b, 245));
+    f.draw(cv, r.x + 36, r.y + 18, t, Weight::SemiBold, 28, TEXT);
+}
+
+#[allow(dead_code)]
+fn unused(_: Argb) {}

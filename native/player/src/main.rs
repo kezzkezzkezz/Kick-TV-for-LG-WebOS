@@ -1,9 +1,14 @@
-//! kickplayer: Kick TV native player for rooted LG webOS 5 (milestone N3).
-//! Plays a live Kick channel full screen: HLS over rustls, MPEG-TS demux, H.264 to the hardware decoder through
-//! libNDL_directmedia, AAC decoded in software (symphonia) and fed to NDL as 16-bit PCM.
+//! kickplayer: Kick TV native app for rooted LG webOS 5 (milestone N1 app shell on the N3 player).
+//! UI: software-rendered kick-ui screens (Following, Browse, Categories, Search, Channel) on fake data.
+//! Playback: HLS over rustls, MPEG-TS demux, H.264 to the hardware decoder through libNDL_directmedia,
+//! AAC decoded in software (symphonia) and fed to NDL as 16-bit PCM.
 mod aac;
+mod h264;
 mod hls;
+#[cfg_attr(not(feature = "tv"), allow(dead_code))]
+mod life;
 mod player;
+mod session;
 mod ts;
 #[cfg(feature = "tv")]
 mod tv;
@@ -16,6 +21,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 static LOG: OnceLock<Mutex<Option<std::fs::File>>> = OnceLock::new();
 static T0: OnceLock<Instant> = OnceLock::new();
+/// Timeline marks from places without a session handle (NDL callbacks, the UI thread).
+static GLOBAL_MARKS: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
+pub fn push_mark(name: &str) { GLOBAL_MARKS.lock().unwrap().push((name.to_string(), now_ms())); }
+pub fn take_global_marks() -> Vec<(String, u64)> { std::mem::take(&mut *GLOBAL_MARKS.lock().unwrap()) }
 
 pub fn now_ms() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0) }
 pub fn uptime_s() -> f64 { T0.get().map(|t| t.elapsed().as_secs_f64()).unwrap_or(0.0) }
@@ -44,12 +53,16 @@ pub struct Tune {
     pub headless: bool,
     pub vqueue: usize,
     pub log_path: Option<String>,
+    /// Start the decoder load at session start, in parallel with the network (false: load once the first keyframe is ready).
+    pub preload: bool,
+    /// Headless only: simulated decoder load time.
+    pub sim_load_ms: u64,
 }
 
 impl Default for Tune {
     fn default() -> Self {
-        Tune { slug: String::new(), url: None, daemon: "127.0.0.1:8787".into(), height: 1080, start_back: 3, vlead_ms: 0.0, alead_ms: 250.0,
-            vclock_audio: true, runsecs: 0.0, headless: false, vqueue: 480, log_path: None }
+        Tune { slug: String::new(), url: None, daemon: "127.0.0.1:8787".into(), height: 1080, start_back: 2, vlead_ms: 0.0, alead_ms: 250.0,
+            vclock_audio: true, runsecs: 0.0, headless: false, vqueue: 480, log_path: None, preload: true, sim_load_ms: 1800 }
     }
 }
 
@@ -66,6 +79,8 @@ impl Tune {
             "vclock" => self.vclock_audio = v != "wall",
             "runsecs" => self.runsecs = v.parse().unwrap_or(self.runsecs),
             "log" => self.log_path = Some(v.into()),
+            "preload" => self.preload = !matches!(v, "0" | "false" | "no"),
+            "sim_load_ms" => self.sim_load_ms = v.parse().unwrap_or(self.sim_load_ms),
             _ => {}
         }
     }
@@ -82,7 +97,7 @@ impl Tune {
             let a = &args[i];
             if a.starts_with('{') {
                 // webOS passes launch params as a JSON string in argv[1]
-                for k in ["slug", "height", "runsecs"] {
+                for k in ["slug", "height", "runsecs", "preload"] {
                     if let Some(v) = hls::json_str(a, k) { t.set(k, &v); }
                     else if let Some(v) = json_num(a, k) { t.set(k, &v); }
                 }
@@ -178,8 +193,8 @@ fn main() {
     for p in paths {
         if let Ok(f) = OpenOptions::new().create(true).write(true).truncate(true).open(&p) { let _ = LOG.set(Mutex::new(Some(f))); break; }
     }
-    log(&format!("kickplayer {} start pid={} epoch_ms={} slug={} height={} headless={} vlead={} alead={} vclock={} runsecs={}",
-        env!("CARGO_PKG_VERSION"), std::process::id(), t0_ms, tune.slug, tune.height, tune.headless, tune.vlead_ms, tune.alead_ms,
+    log(&format!("kickplayer {} start pid={} epoch_ms={} slug={} height={} headless={} start_back={} preload={} vlead={} alead={} vclock={} runsecs={}",
+        env!("CARGO_PKG_VERSION"), std::process::id(), t0_ms, tune.slug, tune.height, tune.headless, tune.start_back, tune.preload, tune.vlead_ms, tune.alead_ms,
         if tune.vclock_audio { "audio" } else { "wall" }, tune.runsecs));
     let stop = Arc::new(AtomicBool::new(false));
     if tune.runsecs > 0.0 {
@@ -194,20 +209,22 @@ fn main() {
     headless(tune, stop, t0_ms);
 }
 
+/// Headless: the same session path as the TV with a simulated sink (decoder load time sim_load_ms, in parallel
+/// with the network when preload is on). Prints the start-up timeline and the usual summary.
 fn headless(tune: Tune, stop: Arc<AtomicBool>, t0_ms: u64) {
-    let mut marks = vec![("process start".to_string(), t0_ms)];
-    let (p, _o) = match player::open(&tune, stop.clone(), &mut marks) {
-        Ok(x) => x,
-        Err(e) => { log(&format!("open failed: {e}")); std::process::exit(2); }
-    };
-    let marks = Arc::new(Mutex::new(marks));
-    let res = Arc::new(Mutex::new(vec![]));
-    { let (s, n, st, r) = (p.stats.clone(), p.net.clone(), stop.clone(), res.clone()); std::thread::spawn(move || monitor(s, n, st, r)); }
-    let mut sink = player::NullSink { buf_bytes: 0.0, last: Instant::now(), rate: 44100.0 };
-    player::pace(&p, &mut sink, &tune, &marks);
-    stop.store(true, Ordering::Relaxed);
-    let s = p.stats.lock().unwrap().clone();
-    let n = p.net.lock().unwrap().clone();
-    summary(t0_ms, &marks.lock().unwrap(), &s, &n, &res.lock().unwrap());
-    std::process::exit(0);
+    if tune.slug.is_empty() && tune.url.is_none() { log("headless needs a slug or --url-file"); std::process::exit(2); }
+    let (load_ms, preload) = (tune.sim_load_ms, tune.preload);
+    let slug = tune.slug.clone();
+    let sess = session::Session::start(tune, &slug, t0_ms, Box::new(move |guess| -> Box<dyn player::Sink> {
+        Box::new(player::NullSink::new(guess, load_ms, !preload))
+    }));
+    let mut last_phase = session::Phase::Opening;
+    while !stop.load(Ordering::Relaxed) && !sess.finished() {
+        let ph = sess.snapshot().phase;
+        if ph != last_phase { log(&format!("phase {:?}", ph)); push_mark(&format!("phase {:?}", ph)); last_phase = ph; }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let failed = matches!(sess.snapshot().phase, session::Phase::Failed(_));
+    sess.stop();
+    std::process::exit(if failed { 2 } else { 0 });
 }

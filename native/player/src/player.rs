@@ -8,18 +8,36 @@ use std::sync::mpsc::{sync_channel, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-pub struct VFrame { pub pts: i64, pub key: bool, pub data: Vec<u8> }
+/// dims: picture size from the SPS, on keyframes that carry one.
+pub struct VFrame { pub pts: i64, pub key: bool, pub dims: Option<(i32, i32)>, pub data: Vec<u8> }
 pub struct AFrame { pub pts: i64, pub pcm: Vec<i16> }
 
-/// Where decoded media goes. pts arguments are milliseconds from the first keyframe.
+/// What the decoder is loaded for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Format { pub w: i32, pub h: i32, pub rate: u32 }
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Ensure {
+    /// Already loaded for this format.
+    Ready,
+    /// The decoder was (re)loaded: its clock restarts, so the pacer re-anchors on this keyframe.
+    Reloaded,
+    /// Still loading (asynchronous start-up load): try again shortly.
+    Pending,
+    #[cfg_attr(not(feature = "tv"), allow(dead_code))]
+    Failed(String),
+}
+
+/// Where decoded media goes. pts arguments are milliseconds from the anchor keyframe.
 pub trait Sink {
+    /// Make sure the decoder is loaded for fmt. Called before the first frame and on every keyframe whose
+    /// format differs from the current one.
+    fn ensure(&mut self, _fmt: Format) -> Ensure { Ensure::Ready }
     fn video(&mut self, data: &[u8], pts_ms: i64) -> bool;
     fn audio(&mut self, pcm: &[i16], pts_ms: i64) -> bool;
     /// Bytes NDL can still take, and the total audio buffer size, when known.
     fn audio_space(&mut self) -> Option<(i64, i64)>;
     fn video_queue(&mut self) -> Option<i32>;
-    /// Called once the stream's PCM rate is known.
-    fn set_rate(&mut self, _rate: u32) {}
 }
 
 #[derive(Default, Clone)]
@@ -35,6 +53,8 @@ pub struct Stats {
     pub aac_err: u64, pub cc_err: u64, pub discont: u64,
     pub buffered_ahead_ms: i64,
     pub width: i32, pub height: i32, pub variant: String, pub rate: u32,
+    /// Decoder reloads after start (resolution or audio-rate change).
+    pub reloads: u64,
     pub samples: Vec<(f64, f64, f64)>, // (t_s, av_ms, aclock_vs_wall_ms)
 }
 
@@ -110,7 +130,12 @@ fn demux_loop(rx: Receiver<Seg>, tx_v: std::sync::mpsc::SyncSender<VFrame>, tx_a
         let mut aa = vec![];
         for e in out {
             match e {
-                Es::Video { pts, key, data } => { let p = pts + adj; last_v = Some(pts + adj); vv.push(VFrame { pts: p, key, data }); }
+                Es::Video { pts, key, data } => {
+                    let p = pts + adj;
+                    last_v = Some(p);
+                    let dims = if key { crate::h264::sps_dims(&data) } else { None };
+                    vv.push(VFrame { pts: p, key, dims, data });
+                }
                 Es::Audio { pts, data } => {
                     let base = pts + adj;
                     aac.decode_pes(&data, |k, pcm, rate| {
@@ -138,7 +163,8 @@ fn demux_loop(rx: Receiver<Seg>, tx_v: std::sync::mpsc::SyncSender<VFrame>, tx_a
 }
 
 /// Feed the sink at the stream's pace until stop. Video follows the audio clock once audio is playing.
-pub fn pace(p: &Pipeline, sink: &mut dyn Sink, tune: &Tune, marks: &Arc<Mutex<Vec<(String, u64)>>>) {
+/// Returns Err when the decoder could not be loaded.
+pub fn pace(p: &Pipeline, sink: &mut dyn Sink, tune: &Tune, marks: &Arc<Mutex<Vec<(String, u64)>>>) -> Result<(), String> {
     let mut pv: Option<VFrame> = None;
     let mut pa: Option<AFrame> = None;
     let mut base: Option<i64> = None;
@@ -155,6 +181,9 @@ pub fn pace(p: &Pipeline, sink: &mut dyn Sink, tune: &Tune, marks: &Arc<Mutex<Ve
     let t_start = Instant::now();
     let mut v_done = false;
     let mut a_done = false;
+    let (vw, vh) = { let s = p.stats.lock().unwrap(); (s.width, s.height) };
+    let mut cur = Format { w: if vw > 0 { vw } else { 1920 }, h: if vh > 0 { vh } else { 1080 }, rate: 0 };
+    let mut pending_logged = false;
     while !p.stop.load(Ordering::Relaxed) {
         if pv.is_none() && !v_done { match p.rx_v.try_recv() { Ok(f) => pv = Some(f), Err(TryRecvError::Disconnected) => v_done = true, Err(_) => {} } }
         if pa.is_none() && !a_done { match p.rx_a.try_recv() { Ok(f) => pa = Some(f), Err(TryRecvError::Disconnected) => a_done = true, Err(_) => {} } }
@@ -163,6 +192,22 @@ pub fn pace(p: &Pipeline, sink: &mut dyn Sink, tune: &Tune, marks: &Arc<Mutex<Ve
             match &pv {
                 Some(v) if !v.key => { pv = None; p.stats.lock().unwrap().v_skipped_prekey += 1; continue; }
                 Some(v) => {
+                    let r = p.stats.lock().unwrap().rate;
+                    // the audio rate is part of the decoder format: give the first AAC frame a moment to decode
+                    if r == 0 && !a_done && t_start.elapsed() < Duration::from_millis(1500) { std::thread::sleep(Duration::from_millis(3)); continue; }
+                    let want = Format { w: v.dims.map(|d| d.0).unwrap_or(cur.w), h: v.dims.map(|d| d.1).unwrap_or(cur.h), rate: if r > 0 { r } else { 48000 } };
+                    match sink.ensure(want) {
+                        Ensure::Pending => {
+                            if !pending_logged { pending_logged = true; log("first keyframe ready, waiting for the decoder load"); marks.lock().unwrap().push(("first keyframe waiting for decoder".into(), now_ms())); }
+                            std::thread::sleep(Duration::from_millis(3));
+                            continue;
+                        }
+                        Ensure::Failed(e) => return Err(e),
+                        Ensure::Ready | Ensure::Reloaded => {}
+                    }
+                    cur = want;
+                    rate = want.rate as f64;
+                    log(&format!("decoder ready for {}x{} pcm {} Hz", want.w, want.h, want.rate));
                     base = Some(v.pts);
                     last = Instant::now();
                     marks.lock().unwrap().push(("first keyframe fed".into(), now_ms()));
@@ -172,6 +217,33 @@ pub fn pace(p: &Pipeline, sink: &mut dyn Sink, tune: &Tune, marks: &Arc<Mutex<Ve
             }
             continue;
         };
+        // format check on keyframes: resolution (SPS) or PCM rate changed -> reload and re-anchor
+        if let Some(v) = &pv {
+            if v.key {
+                let r = p.stats.lock().unwrap().rate;
+                let want = Format { w: v.dims.map(|d| d.0).unwrap_or(cur.w), h: v.dims.map(|d| d.1).unwrap_or(cur.h), rate: if r > 0 { r } else { cur.rate } };
+                if want != cur {
+                    log(&format!("format change at {:.0} ms: {}x{} {} Hz -> {}x{} {} Hz", clock, cur.w, cur.h, cur.rate, want.w, want.h, want.rate));
+                    match sink.ensure(want) {
+                        Ensure::Pending => { std::thread::sleep(Duration::from_millis(3)); continue; }
+                        Ensure::Failed(e) => return Err(e),
+                        Ensure::Ready => { cur = want; rate = want.rate as f64; }
+                        Ensure::Reloaded => {
+                            cur = want;
+                            rate = want.rate as f64;
+                            base = Some(v.pts);
+                            clock = 0.0; last = Instant::now(); stalled = false;
+                            last_v_ms = -1; last_a_end = 0.0; abuf_ms = 0.0; aclock_ok = false;
+                            let mut s = p.stats.lock().unwrap();
+                            s.reloads += 1; s.width = want.w; s.height = want.h;
+                            drop(s);
+                            log("decoder reloaded, timeline re-anchored on this keyframe");
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
         let now = Instant::now();
         let dt = now.duration_since(last).as_secs_f64() * 1000.0;
         last = now;
@@ -222,10 +294,6 @@ pub fn pace(p: &Pipeline, sink: &mut dyn Sink, tune: &Tune, marks: &Arc<Mutex<Ve
             pa = p.rx_a.try_recv().ok();
             fed_any = true;
         }
-        if let Some(r) = { let s = p.stats.lock().unwrap(); if s.rate > 0 { Some(s.rate as f64) } else { None } } {
-            if r != rate { sink.set_rate(r as u32); }
-            rate = r;
-        }
         if last_sample.elapsed() >= Duration::from_millis(500) {
             last_sample = Instant::now();
             if let Some(q) = sink.video_queue() { vq = q; }
@@ -245,16 +313,38 @@ pub fn pace(p: &Pipeline, sink: &mut dyn Sink, tune: &Tune, marks: &Arc<Mutex<Ve
         }
         if !fed_any { std::thread::sleep(Duration::from_millis(2)); }
     }
+    Ok(())
 }
 
-/// Headless sink: simulates an audio device draining at real time (used on desktops and for TV dry runs).
-pub struct NullSink { pub buf_bytes: f64, pub last: Instant, pub rate: f64 }
+/// Headless sink: simulates an audio device draining at real time and NDL's load time (started at creation,
+/// in parallel with the network, like the TV's NdlSink). Used on desktops and for TV dry runs.
+pub struct NullSink { pub buf_bytes: f64, pub last: Instant, pub rate: f64, created: Instant, load_ms: u64, loaded: Format, lazy: bool }
+impl NullSink {
+    /// lazy: the load happens when the first keyframe is ready (the N3 order) instead of at creation.
+    pub fn new(guess: Format, load_ms: u64, lazy: bool) -> Self {
+        NullSink { buf_bytes: 0.0, last: Instant::now(), rate: guess.rate as f64, created: Instant::now(), load_ms, loaded: guess, lazy }
+    }
+}
 impl Sink for NullSink {
+    fn ensure(&mut self, f: Format) -> Ensure {
+        if self.lazy {
+            self.lazy = false;
+            log(&format!("sim: load for {}x{} {} Hz ({} ms, not preloaded)", f.w, f.h, f.rate, self.load_ms));
+            std::thread::sleep(Duration::from_millis(self.load_ms));
+            self.loaded = f; self.rate = f.rate as f64; self.last = Instant::now();
+            return Ensure::Ready;
+        }
+        if self.created.elapsed() < Duration::from_millis(self.load_ms) { return Ensure::Pending; }
+        if f == self.loaded { return Ensure::Ready; }
+        log(&format!("sim: reload for {}x{} {} Hz ({} ms)", f.w, f.h, f.rate, self.load_ms));
+        std::thread::sleep(Duration::from_millis(self.load_ms));
+        self.loaded = f; self.rate = f.rate as f64; self.buf_bytes = 0.0; self.last = Instant::now();
+        Ensure::Reloaded
+    }
     fn video(&mut self, _d: &[u8], _p: i64) -> bool { true }
     fn audio(&mut self, pcm: &[i16], _p: i64) -> bool { self.drain(); self.buf_bytes += (pcm.len() * 2) as f64; true }
     fn audio_space(&mut self) -> Option<(i64, i64)> { self.drain(); let total = 64_000i64; Some((total - self.buf_bytes as i64, total)) }
     fn video_queue(&mut self) -> Option<i32> { Some(0) }
-    fn set_rate(&mut self, rate: u32) { self.drain(); self.rate = rate as f64; }
 }
 impl NullSink {
     fn drain(&mut self) {
@@ -277,4 +367,72 @@ pub fn drift_summary(samples: &[(f64, f64, f64)], pick: impl Fn(&(f64, f64, f64)
     let min = steady.iter().map(|s| pick(s)).fold(f64::INFINITY, f64::min);
     let max = steady.iter().map(|s| pick(s)).fold(f64::NEG_INFINITY, f64::max);
     Some((first, last, min, max, steady.len()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc::sync_channel;
+
+    struct Mock { pending_until: Instant, loaded: Format, ensures: Vec<Format>, video: Vec<(i64, i32)>, cur_h: i32 }
+    impl Sink for Mock {
+        fn ensure(&mut self, f: Format) -> Ensure {
+            if Instant::now() < self.pending_until { return Ensure::Pending; }
+            self.ensures.push(f);
+            let r = if f == self.loaded { Ensure::Ready } else { Ensure::Reloaded };
+            self.loaded = f; self.cur_h = f.h;
+            r
+        }
+        fn video(&mut self, _d: &[u8], pts: i64) -> bool { self.video.push((pts, self.cur_h)); true }
+        fn audio(&mut self, _p: &[i16], _t: i64) -> bool { true }
+        fn audio_space(&mut self) -> Option<(i64, i64)> { None }
+        fn video_queue(&mut self) -> Option<i32> { Some(0) }
+    }
+
+    /// 1080p for 0.5 s, then a 720p keyframe: one reload, timeline restarts at 0 on the new keyframe.
+    #[test]
+    fn reload_on_resolution_change_reanchors() {
+        let (tx_v, rx_v) = sync_channel(1000);
+        let (_tx_a, rx_a) = sync_channel::<AFrame>(10);
+        let base = 900_000i64;
+        for i in 0..60i64 {
+            let key = i == 0 || i == 30;
+            let dims = if i == 0 { Some((1920, 1080)) } else if i == 30 { Some((1280, 720)) } else { None };
+            tx_v.send(VFrame { pts: base + i * 1500, key, dims, data: vec![] }).unwrap();
+        }
+        drop(tx_v);
+        drop(_tx_a);
+        let p = Pipeline { rx_v, rx_a, net: Default::default(), stats: Arc::new(Mutex::new(Stats { width: 1920, height: 1080, rate: 44100, ..Default::default() })),
+            stop: Arc::new(AtomicBool::new(false)), newest_v: Arc::new(AtomicI64::new(i64::MIN)) };
+        let mut m = Mock { pending_until: Instant::now() + Duration::from_millis(150), loaded: Format { w: 1920, h: 1080, rate: 44100 }, ensures: vec![], video: vec![], cur_h: 1080 };
+        let t = Instant::now();
+        let tune = Tune { vclock_audio: false, ..Default::default() };
+        pace(&p, &mut m, &tune, &Arc::new(Mutex::new(vec![]))).unwrap();
+        assert!(t.elapsed() >= Duration::from_millis(150), "waited for the pending load");
+        assert_eq!(m.ensures.len(), 2);
+        assert_eq!(m.ensures[1], Format { w: 1280, h: 720, rate: 44100 });
+        assert_eq!(p.stats.lock().unwrap().reloads, 1);
+        assert_eq!(m.video.len(), 60);
+        assert_eq!(m.video[0], (0, 1080));
+        assert_eq!(m.video[29].0, 29 * 1500 / 90);
+        assert_eq!(m.video[30], (0, 720), "re-anchored on the 720p keyframe");
+        assert_eq!(m.video[59].0, 29 * 1500 / 90);
+    }
+
+    #[test]
+    fn failed_load_is_an_error() {
+        struct Bad;
+        impl Sink for Bad {
+            fn ensure(&mut self, _f: Format) -> Ensure { Ensure::Failed("no decoder".into()) }
+            fn video(&mut self, _d: &[u8], _p: i64) -> bool { true }
+            fn audio(&mut self, _p: &[i16], _t: i64) -> bool { true }
+            fn audio_space(&mut self) -> Option<(i64, i64)> { None }
+            fn video_queue(&mut self) -> Option<i32> { None }
+        }
+        let (tx_v, rx_v) = sync_channel(4);
+        let (_tx_a, rx_a) = sync_channel::<AFrame>(1);
+        tx_v.send(VFrame { pts: 0, key: true, dims: None, data: vec![] }).unwrap();
+        let p = Pipeline { rx_v, rx_a, net: Default::default(), stats: Default::default(), stop: Arc::new(AtomicBool::new(false)), newest_v: Arc::new(AtomicI64::new(i64::MIN)) };
+        assert_eq!(pace(&p, &mut Bad, &Tune::default(), &Arc::new(Mutex::new(vec![]))), Err("no decoder".into()));
+    }
 }

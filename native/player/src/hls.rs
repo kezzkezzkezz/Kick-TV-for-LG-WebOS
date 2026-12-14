@@ -162,7 +162,7 @@ pub fn agent() -> ureq::Agent {
     ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(6))
         .timeout_read(Duration::from_secs(10))
-        .user_agent("Mozilla/5.0 (Web0S; Linux/SmartTV) KickTV-native/0.3")
+        .user_agent(concat!("Mozilla/5.0 (Web0S; Linux/SmartTV) KickTV-native/", env!("CARGO_PKG_VERSION")))
         .build()
 }
 

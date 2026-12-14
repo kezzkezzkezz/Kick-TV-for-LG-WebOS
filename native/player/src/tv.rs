@@ -1,14 +1,18 @@
-//! TV front end: SDL2 window + OSD (LG's SDL 2.0.10 fork), remote keys, and the NDL DirectMedia sink.
-use crate::player::{self, Sink};
-use crate::{log, monitor, now_ms, summary, Tune};
+//! TV front end: the kick-ui app shell drawn into one ARGB streaming texture (LG's SDL 2.0.10 fork), remote keys,
+//! lifecycle (suspend/resume), and the NDL DirectMedia sink with an asynchronous start-up load.
+use crate::life::{self, Life, Lifecycle};
+use crate::player::{Ensure, Format, Sink};
+use crate::session::{Phase, Session};
+use crate::{log, now_ms, push_mark, Tune};
+use kick_ui::app::{key_from_lg, Action, App, Key};
+use kick_ui::canvas::Canvas;
+use kick_ui::text::Fonts;
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-#[repr(C)] #[derive(Clone, Copy)] struct Rect { x: c_int, y: c_int, w: c_int, h: c_int }
-#[repr(C)] #[derive(Clone, Copy)] struct Color { r: u8, g: u8, b: u8, a: u8 }
-#[repr(C)] struct Surface { flags: u32, format: *mut c_void, w: c_int, h: c_int }
 #[repr(C)] #[derive(Clone, Copy)] struct VideoInfo { width: c_int, height: c_int, vtype: c_int, unknown1: c_int }
 #[repr(C)] #[derive(Clone, Copy)] struct PcmInfo { atype: c_int, unknown1: c_int, format: *const c_char, layout: *const c_char, channel_mode: *const c_char, sample_rate: c_int }
 #[repr(C)] #[derive(Clone, Copy)] union AudioInfo { atype: c_int, pcm: PcmInfo, padding: [u8; 32] }
@@ -23,21 +27,14 @@ extern "C" {
     fn SDL_DestroyWindow(w: *mut c_void);
     fn SDL_CreateRenderer(w: *mut c_void, i: c_int, f: u32) -> *mut c_void;
     fn SDL_DestroyRenderer(r: *mut c_void);
-    fn SDL_SetRenderDrawColor(r: *mut c_void, a: u8, b: u8, c: u8, d: u8) -> c_int;
-    fn SDL_SetRenderDrawBlendMode(r: *mut c_void, m: c_int) -> c_int;
-    fn SDL_RenderClear(r: *mut c_void) -> c_int;
-    fn SDL_RenderFillRect(r: *mut c_void, rc: *const Rect) -> c_int;
-    fn SDL_RenderCopy(r: *mut c_void, t: *mut c_void, s: *const Rect, d: *const Rect) -> c_int;
+    fn SDL_CreateTexture(r: *mut c_void, format: u32, access: c_int, w: c_int, h: c_int) -> *mut c_void;
+    fn SDL_UpdateTexture(t: *mut c_void, rect: *const c_void, pixels: *const c_void, pitch: c_int) -> c_int;
+    fn SDL_SetTextureBlendMode(t: *mut c_void, m: c_int) -> c_int;
+    fn SDL_RenderCopy(r: *mut c_void, t: *mut c_void, s: *const c_void, d: *const c_void) -> c_int;
     fn SDL_RenderPresent(r: *mut c_void);
-    fn SDL_CreateTextureFromSurface(r: *mut c_void, s: *mut Surface) -> *mut c_void;
     fn SDL_DestroyTexture(t: *mut c_void);
-    fn SDL_FreeSurface(s: *mut Surface);
     fn SDL_PollEvent(e: *mut [u8; 64]) -> c_int;
     fn SDL_Delay(ms: u32);
-    fn TTF_Init() -> c_int;
-    fn TTF_OpenFont(p: *const c_char, s: c_int) -> *mut c_void;
-    fn TTF_CloseFont(f: *mut c_void);
-    fn TTF_RenderUTF8_Blended(f: *mut c_void, t: *const c_char, c: Color) -> *mut Surface;
     fn NDL_DirectMediaInit(app_id: *const c_char, cb: *const c_void) -> c_int;
     fn NDL_DirectMediaQuit() -> c_int;
     fn NDL_DirectMediaGetError() -> *const c_char;
@@ -50,20 +47,98 @@ extern "C" {
     fn NDL_DirectVideoGetRenderBufferLength(len: *mut c_int) -> c_int;
 }
 
+const PIXELFORMAT_ARGB8888: u32 = 0x1636_2004;
+const TEXTUREACCESS_STREAMING: c_int = 1;
+
 fn cs(s: &str) -> CString { CString::new(s.replace('\0', "")).unwrap_or_default() }
 fn sdl_err() -> String { unsafe { CStr::from_ptr(SDL_GetError()).to_string_lossy().into_owned() } }
 fn ndl_err() -> String { unsafe { let p = NDL_DirectMediaGetError(); if p.is_null() { "?".into() } else { CStr::from_ptr(p).to_string_lossy().into_owned() } } }
 
-static MARKS: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
 extern "C" fn ndl_cb(t: c_int, n: i64, s: *const c_char) {
     let sv = if s.is_null() { String::new() } else { unsafe { CStr::from_ptr(s).to_string_lossy().into_owned() } };
     log(&format!("NDL callback type=0x{:02x} num={} str={}", t, n, sv));
-    let name = match t { 0x16 => "NDL load completed", 0x1a => "NDL playing (first frame)", _ => "" };
-    if !name.is_empty() { MARKS.lock().unwrap().push((name.into(), now_ms())); }
+    match t { 0x16 => push_mark("NDL load completed"), 0x1a => push_mark("NDL playing (first frame)"), 0x17 => push_mark("NDL unloaded"), _ => {} }
 }
 
-struct NdlSink { total: Option<i64>, verr_logged: u32, aerr_logged: u32 }
+// ---- NDL: one process-wide init, loads serialised by a lock ----
+static NDL_LOCK: Mutex<bool> = Mutex::new(false); // true once NDL_DirectMediaInit succeeded
+static APPID: Mutex<String> = Mutex::new(String::new());
+
+fn ndl_load(f: Format) -> Result<Format, String> {
+    let mut inited = NDL_LOCK.lock().unwrap();
+    unsafe {
+        if !*inited {
+            let appid = APPID.lock().unwrap().clone();
+            let t = Instant::now();
+            let r = NDL_DirectMediaInit(cs(&appid).as_ptr(), std::ptr::null());
+            log(&format!("NDL_DirectMediaInit({appid}) -> {r} {} in {} ms", if r != 0 { ndl_err() } else { "ok".into() }, t.elapsed().as_millis()));
+            if r != 0 { return Err(format!("init {r}: {}", ndl_err())); }
+            *inited = true;
+        }
+        let (fmt, lay, mode) = (cs("S16LE"), cs("interleaved"), cs("stereo"));
+        let rate_enum = match f.rate { 48000 => 1, 44100 => 2, 32000 => 3, 24000 => 4, 22050 => 5, 16000 => 6, _ => 2 };
+        let mut info = DataInfo { video: VideoInfo { width: f.w, height: f.h, vtype: 1, unknown1: 0 },
+            audio: AudioInfo { pcm: PcmInfo { atype: 1, unknown1: 0, format: fmt.as_ptr(), layout: lay.as_ptr(), channel_mode: mode.as_ptr(), sample_rate: rate_enum } } };
+        let t = Instant::now();
+        let r = NDL_DirectMediaLoad(&mut info, ndl_cb);
+        log(&format!("NDL_DirectMediaLoad(h264 {}x{} + pcm {} Hz) -> {r} {} in {} ms", f.w, f.h, f.rate, if r != 0 { ndl_err() } else { "ok".into() }, t.elapsed().as_millis()));
+        if r != 0 { return Err(format!("load {r}: {}", ndl_err())); }
+        push_mark("NDL loaded");
+        let z = [0u16; 8];
+        NDL_DirectAudioPlay(z.as_ptr() as *const c_void, 4, 0);
+    }
+    Ok(f)
+}
+fn ndl_unload() {
+    let _g = NDL_LOCK.lock().unwrap();
+    let t = Instant::now();
+    let r = unsafe { NDL_DirectMediaUnload() };
+    log(&format!("NDL_DirectMediaUnload -> {r} in {} ms", t.elapsed().as_millis()));
+}
+
+enum NdlState { Idle, Loading(JoinHandle<Result<Format, String>>), Loaded(Format), Failed(String) }
+
+/// NDL sink. With preload, the load runs on its own thread from creation (in parallel with the network);
+/// gate holds it back until the window exists.
+struct NdlSink { st: NdlState, total: Option<i64>, verr_logged: u32, aerr_logged: u32 }
+impl NdlSink {
+    fn new(guess: Format, preload: bool, gate: Arc<AtomicBool>) -> NdlSink {
+        let st = if preload {
+            match std::thread::Builder::new().name("ndl-load".into()).spawn(move || {
+                while !gate.load(Ordering::Relaxed) { std::thread::sleep(Duration::from_millis(5)); }
+                push_mark("NDL preload start");
+                ndl_load(guess)
+            }) { Ok(h) => NdlState::Loading(h), Err(e) => NdlState::Failed(e.to_string()) }
+        } else { NdlState::Idle };
+        NdlSink { st, total: None, verr_logged: 0, aerr_logged: 0 }
+    }
+}
 impl Sink for NdlSink {
+    fn ensure(&mut self, f: Format) -> Ensure {
+        if let NdlState::Loading(h) = &self.st { if !h.is_finished() { return Ensure::Pending; } }
+        let st = std::mem::replace(&mut self.st, NdlState::Idle);
+        let (next, res) = match st {
+            NdlState::Loading(h) => match h.join().unwrap_or_else(|_| Err("load thread panicked".into())) {
+                Ok(g) if g == f => (NdlState::Loaded(g), Ensure::Ready),
+                Ok(g) => {
+                    log(&format!("preloaded {}x{} {} Hz but the stream is {}x{} {} Hz: reloading", g.w, g.h, g.rate, f.w, f.h, f.rate));
+                    ndl_unload();
+                    match ndl_load(f) { Ok(x) => (NdlState::Loaded(x), Ensure::Reloaded), Err(e) => (NdlState::Failed(e.clone()), Ensure::Failed(e)) }
+                }
+                Err(e) => (NdlState::Failed(e.clone()), Ensure::Failed(e)),
+            },
+            NdlState::Idle => match ndl_load(f) { Ok(x) => (NdlState::Loaded(x), Ensure::Ready), Err(e) => (NdlState::Failed(e.clone()), Ensure::Failed(e)) },
+            NdlState::Loaded(g) if g == f => (NdlState::Loaded(g), Ensure::Ready),
+            NdlState::Loaded(_) => {
+                ndl_unload();
+                match ndl_load(f) { Ok(x) => (NdlState::Loaded(x), Ensure::Reloaded), Err(e) => (NdlState::Failed(e.clone()), Ensure::Failed(e)) }
+            }
+            NdlState::Failed(e) => (NdlState::Failed(e.clone()), Ensure::Failed(e)),
+        };
+        if res == Ensure::Reloaded { self.total = None; }
+        self.st = next;
+        res
+    }
     fn video(&mut self, d: &[u8], pts: i64) -> bool {
         let r = unsafe { NDL_DirectVideoPlay(d.as_ptr() as *const c_void, d.len() as u32, pts) };
         if r != 0 && self.verr_logged < 10 { self.verr_logged += 1; log(&format!("NDL_DirectVideoPlay -> {r} ({})", ndl_err())); }
@@ -87,32 +162,61 @@ impl Sink for NdlSink {
         if unsafe { NDL_DirectVideoGetRenderBufferLength(&mut l) } == 0 { Some(l) } else { None }
     }
 }
-
-struct Text { tex: *mut c_void, w: c_int, h: c_int }
-unsafe fn text(r: *mut c_void, f: *mut c_void, s: &str, c: Color) -> Option<Text> {
-    if f.is_null() || s.is_empty() { return None; }
-    let c_ = cs(s);
-    let surf = TTF_RenderUTF8_Blended(f, c_.as_ptr(), c);
-    if surf.is_null() { return None; }
-    let (w, h) = ((*surf).w, (*surf).h);
-    let tex = SDL_CreateTextureFromSurface(r, surf);
-    SDL_FreeSurface(surf);
-    if tex.is_null() { None } else { Some(Text { tex, w, h }) }
+impl Drop for NdlSink {
+    fn drop(&mut self) {
+        match std::mem::replace(&mut self.st, NdlState::Idle) {
+            NdlState::Loading(h) => { if let Ok(Ok(_)) = h.join() { ndl_unload(); } }
+            NdlState::Loaded(_) => ndl_unload(),
+            _ => {}
+        }
+    }
 }
-unsafe fn draw(r: *mut c_void, t: &Option<Text>, x: c_int, y: c_int) {
-    if let Some(t) = t { SDL_RenderCopy(r, t.tex, std::ptr::null(), &Rect { x, y, w: t.w, h: t.h }); }
-}
-fn free(t: &mut Option<Text>) { if let Some(t) = t.take() { unsafe { SDL_DestroyTexture(t.tex) } } }
 
 /// LG's SDL fork puts keysym.scancode at byte 20 and keysym.sym at 24 (upstream: 16 and 20).
 fn key_of(ev: &[u8; 64]) -> (i32, i32) {
     (i32::from_ne_bytes([ev[20], ev[21], ev[22], ev[23]]), i32::from_ne_bytes([ev[24], ev[25], ev[26], ev[27]]))
 }
-pub fn is_back(sc: i32, sym: i32) -> bool { sc == 482 || sym == 0x4000010e || sym == 27 }
+
+fn start_session(tune: &Tune, slug: &str, t0_ms: u64, gate: &Arc<AtomicBool>) -> Session {
+    log(&format!("play {slug}"));
+    push_mark("play requested");
+    let (preload, gate) = (tune.preload, gate.clone());
+    Session::start(tune.clone(), slug, t0_ms, Box::new(move |guess| -> Box<dyn Sink> { Box::new(NdlSink::new(guess, preload, gate)) }))
+}
+
+/// Copy the session state into the player view. Returns true when something visible changed.
+fn sync_player(app: &mut App, sess: &Session) -> bool {
+    let sh = sess.snapshot();
+    let before = (app.player.loading, app.player.error.clone(), app.player.status.clone(), app.player.stats.clone());
+    match &sh.phase {
+        Phase::Opening => { app.player.loading = true; app.player.status = "Connecting…".into(); }
+        Phase::Starting => { app.player.loading = true; app.player.status = format!("{}  ·  starting", sh.label); }
+        Phase::Playing => { app.player.loading = false; app.player.status = format!("{}  ·  live  ·  OK for stats  ·  Back to return", sh.label); }
+        Phase::Ended => { app.player.loading = false; app.player.error = Some("The stream ended.".into()); }
+        Phase::Failed(e) => { app.player.loading = false; app.player.error = Some(e.clone()); }
+    }
+    if app.player.show_stats {
+        if let Some(st) = &sh.stats {
+            let s = st.lock().unwrap().clone();
+            app.player.stats = Some(format!("{} {}x{}   fed {} frames   stalls {}   abuf {:.0} ms   vq {}   A/V {}   clock {}   ahead {:.1} s   reloads {}",
+                s.variant, s.width, s.height, s.fed_v, s.stalls, s.abuf_ms, s.vqueue, s.av_ms.map(|v| format!("{v:+.0} ms")).unwrap_or("-".into()), s.clock_src, s.buffered_ahead_ms as f64 / 1000.0, s.reloads));
+        }
+    }
+    before != (app.player.loading, app.player.error.clone(), app.player.status.clone(), app.player.stats.clone())
+}
 
 pub fn run(tune: Tune, stop: Arc<AtomicBool>, t0_ms: u64) -> i32 {
-    MARKS.lock().unwrap().push(("process start".into(), t0_ms));
-    let appid = std::env::var("APPID").unwrap_or_else(|_| "com.tvcontrol.nativeplayer".into());
+    push_mark("process start");
+    *APPID.lock().unwrap() = std::env::var("APPID").unwrap_or_else(|_| "com.tvcontrol.nativeplayer".into());
+    let gate = Arc::new(AtomicBool::new(false));
+    let mut app = App::new(kick_ui::data::fake());
+    app.set_time(now_ms());
+    // Deep link: start the session (network) before SDL init; the NDL load waits on the gate for the window.
+    let mut session: Option<Session> = None;
+    if !tune.slug.is_empty() {
+        let _ = app.open_player(&tune.slug);
+        session = Some(start_session(&tune, &tune.slug, t0_ms, &gate));
+    }
     unsafe {
         SDL_SetHint(cs("SDL_WEBOS_ACCESS_POLICY_KEYS_BACK").as_ptr(), cs("true").as_ptr());
         SDL_SetHint(cs("SDL_WEBOS_ACCESS_POLICY_KEYS_EXIT").as_ptr(), cs("true").as_ptr());
@@ -122,160 +226,103 @@ pub fn run(tune: Tune, stop: Arc<AtomicBool>, t0_ms: u64) -> i32 {
         if win.is_null() { log(&format!("CreateWindow failed: {}", sdl_err())); SDL_Quit(); return 3; }
         let ren = SDL_CreateRenderer(win, -1, 0x2 | 0x4);
         if ren.is_null() { log(&format!("CreateRenderer failed: {}", sdl_err())); SDL_DestroyWindow(win); SDL_Quit(); return 3; }
-        MARKS.lock().unwrap().push(("window ready".into(), now_ms()));
-        TTF_Init();
-        let font_big = TTF_OpenFont(cs("/usr/share/fonts/LG_Smart_UI-SemiBold.ttf").as_ptr(), 48);
-        let font = TTF_OpenFont(cs("/usr/share/fonts/LG_Smart_UI-Regular.ttf").as_ptr(), 30);
-        let white = Color { r: 255, g: 255, b: 255, a: 255 };
-        let green = Color { r: 83, g: 252, b: 24, a: 255 };
-        let mut title = text(ren, font_big, &format!("Kick  ·  {}", tune.slug), green);
-        let mut status = text(ren, font, "Loading…", white);
-        let present = |title: &Option<Text>, status: &Option<Text>, stats: &Option<Text>, osd: bool, video: bool| {
-            SDL_SetRenderDrawBlendMode(ren, 0);
-            if video { SDL_SetRenderDrawColor(ren, 0, 0, 0, 0) } else { SDL_SetRenderDrawColor(ren, 12, 14, 16, 255) };
-            SDL_RenderClear(ren);
-            if osd {
-                SDL_SetRenderDrawColor(ren, 0, 0, 0, 170);
-                SDL_RenderFillRect(ren, &Rect { x: 0, y: 900, w: 1920, h: 180 });
-                SDL_SetRenderDrawBlendMode(ren, 1);
-                SDL_SetRenderDrawColor(ren, 83, 252, 24, 255);
-                SDL_RenderFillRect(ren, &Rect { x: 80, y: 930, w: 8, h: 56 });
-                draw(ren, title, 110, 928);
-                draw(ren, status, 110, 1000);
-            }
-            if stats.is_some() {
-                SDL_SetRenderDrawBlendMode(ren, 0);
-                SDL_SetRenderDrawColor(ren, 0, 0, 0, 170);
-                SDL_RenderFillRect(ren, &Rect { x: 60, y: 60, w: 1800, h: 60 });
-                SDL_SetRenderDrawBlendMode(ren, 1);
-                draw(ren, stats, 80, 72);
-            }
-            SDL_RenderPresent(ren);
-        };
-        present(&title, &status, &None, true, false);
-
-        // open the stream (daemon lookup, master playlist, fetch + demux threads)
-        let mut marks = vec![];
-        let opened = player::open(&tune, stop.clone(), &mut marks);
-        MARKS.lock().unwrap().extend(marks);
-        let (p, o) = match opened {
-            Ok(x) => x,
-            Err(e) => {
-                log(&format!("open failed: {e}"));
-                free(&mut status);
-                status = text(ren, font, &format!("Can't play: {e}  (Back to exit)"), white);
-                present(&title, &status, &None, true, false);
-                let t = Instant::now();
-                let mut ev = [0u8; 64];
-                'w: while t.elapsed() < Duration::from_secs(20) && !stop.load(Ordering::Relaxed) {
-                    while SDL_PollEvent(&mut ev) != 0 {
-                        let ty = u32::from_ne_bytes([ev[0], ev[1], ev[2], ev[3]]);
-                        if ty == 0x100 { break 'w; }
-                        if ty == 0x300 { let (sc, sym) = key_of(&ev); log(&format!("KEY down scancode={sc} sym=0x{sym:x}")); if is_back(sc, sym) { break 'w; } }
-                    }
-                    SDL_Delay(50);
-                }
-                free(&mut title); free(&mut status);
-                SDL_DestroyRenderer(ren); SDL_DestroyWindow(win); SDL_Quit();
-                return 2;
-            }
-        };
-        free(&mut status);
-        let label = format!("{}  ·  {} {}x{}{}", o.variant.name, if o.title.is_empty() { "live" } else { "LIVE" }, o.variant.width, o.variant.height,
-            if o.title.is_empty() { String::new() } else { format!("  ·  {}", o.title.chars().take(70).collect::<String>()) });
-        status = text(ren, font, &label, white);
-
-        // wait for the first decoded audio so NDL is loaded with the right PCM rate (Kick: 44.1 kHz)
-        let tw = Instant::now();
-        while p.stats.lock().unwrap().rate == 0 && tw.elapsed() < Duration::from_secs(6) && !stop.load(Ordering::Relaxed) { SDL_Delay(10); }
-        let rate = { let r = p.stats.lock().unwrap().rate; if r == 0 { 44100 } else { r } };
-        let r = NDL_DirectMediaInit(cs(&appid).as_ptr(), std::ptr::null());
-        log(&format!("NDL_DirectMediaInit({appid}) -> {r} {}", if r != 0 { ndl_err() } else { "ok".into() }));
-        let (fmt, lay, mode) = (cs("S16LE"), cs("interleaved"), cs("stereo"));
-        let rate_enum = match rate { 48000 => 1, 44100 => 2, 32000 => 3, 24000 => 4, 22050 => 5, 16000 => 6, _ => 2 };
-        let mut info = DataInfo { video: VideoInfo { width: o.variant.width, height: o.variant.height, vtype: 1, unknown1: 0 },
-            audio: AudioInfo { pcm: PcmInfo { atype: 1, unknown1: 0, format: fmt.as_ptr(), layout: lay.as_ptr(), channel_mode: mode.as_ptr(), sample_rate: rate_enum } } };
-        let r2 = NDL_DirectMediaLoad(&mut info, ndl_cb);
-        log(&format!("NDL_DirectMediaLoad(h264 {}x{} + pcm {} Hz) -> {r2} {}", o.variant.width, o.variant.height, rate, if r2 != 0 { ndl_err() } else { "ok".into() }));
-        MARKS.lock().unwrap().push(("NDL loaded".into(), now_ms()));
-        let ndl_ok = r2 == 0;
-        if ndl_ok {
-            let z = [0u16; 8];
-            NDL_DirectAudioPlay(z.as_ptr() as *const c_void, 4, 0);
-        }
-
-        let stats = p.stats.clone();
-        let net = p.net.clone();
-        let res = Arc::new(Mutex::new(vec![]));
-        { let (s, n, st, r) = (stats.clone(), net.clone(), stop.clone(), res.clone()); std::thread::spawn(move || monitor(s, n, st, r)); }
-        let marks_arc = Arc::new(Mutex::new(vec![]));
-        let feeder = if ndl_ok {
-            let (tune2, m2) = (tune.clone(), marks_arc.clone());
-            Some(std::thread::Builder::new().name("feed".into()).spawn(move || {
-                let mut sink = NdlSink { total: None, verr_logged: 0, aerr_logged: 0 };
-                player::pace(&p, &mut sink, &tune2, &m2);
-            }).unwrap())
-        } else { None };
-
+        let tex = SDL_CreateTexture(ren, PIXELFORMAT_ARGB8888, TEXTUREACCESS_STREAMING, 1920, 1080);
+        if tex.is_null() { log(&format!("CreateTexture failed: {}", sdl_err())); SDL_DestroyRenderer(ren); SDL_DestroyWindow(win); SDL_Quit(); return 3; }
+        // No blending: the texture's straight-alpha pixels replace the graphics plane, so transparent areas show video.
+        SDL_SetTextureBlendMode(tex, 0);
+        push_mark("window ready");
+        gate.store(true, Ordering::Relaxed);
+        let tf = Instant::now();
+        let mut fonts = match Fonts::load_default() { Ok(f) => f, Err(e) => { log(&format!("fonts: {e}")); SDL_DestroyTexture(tex); SDL_DestroyRenderer(ren); SDL_DestroyWindow(win); SDL_Quit(); return 3; } };
+        log(&format!("fonts loaded in {} ms", tf.elapsed().as_millis()));
+        let mut cv = Canvas::new(1920, 1080);
         let mut ev = [0u8; 64];
-        let mut osd_until = Instant::now() + Duration::from_secs(5);
-        let mut stats_on = false;
-        let mut stats_tex: Option<Text> = None;
-        let mut last_draw = Instant::now() - Duration::from_secs(1);
-        let mut drawn_osd = true;
-        let mut frames = 0u64;
-        let mut back_seen = false;
-        while !stop.load(Ordering::Relaxed) {
+        let mut lc = Lifecycle::default();
+        let mut resume_slug: Option<String> = None;
+        let mut dirty = true;
+        let mut osd_was = app.osd_visible();
+        let mut last_sync = Instant::now() - Duration::from_secs(1);
+        let (mut frames, mut render_ms_max, mut render_ms_sum) = (0u64, 0f64, 0f64);
+        let mut first_frame = true;
+        'main: while !stop.load(Ordering::Relaxed) {
+            app.set_time(now_ms());
             while SDL_PollEvent(&mut ev) != 0 {
                 let ty = u32::from_ne_bytes([ev[0], ev[1], ev[2], ev[3]]);
+                let mut act = Action::None;
                 match ty {
-                    0x100 => { log("SDL_QUIT"); stop.store(true, Ordering::Relaxed); }
-                    0x300 | 0x301 => {
+                    0x100 => { log("SDL_QUIT"); break 'main; }
+                    0x300 => {
                         let (sc, sym) = key_of(&ev);
-                        log(&format!("KEY {} scancode={sc} sym=0x{sym:x}", if ty == 0x300 { "down" } else { "up" }));
-                        if ty == 0x300 {
-                            if is_back(sc, sym) { log(&format!("BACK (scancode {sc}, sym 0x{sym:x}) -> exit")); back_seen = true; stop.store(true, Ordering::Relaxed); }
-                            else if sc == 40 { stats_on = !stats_on; if !stats_on { free(&mut stats_tex); } last_draw = Instant::now() - Duration::from_secs(1); }
-                            else { osd_until = Instant::now() + Duration::from_secs(4); }
+                        let k = key_from_lg(sc, sym);
+                        log(&format!("KEY down scancode={sc} sym=0x{sym:x} -> {k:?}"));
+                        if let Some(k) = k { act = app.handle(k); }
+                    }
+                    0x301 => {}
+                    _ => {
+                        let we = life::window_event_id(&ev);
+                        if ty == life::SDL_WINDOWEVENT || (0x101..=0x106).contains(&ty) {
+                            log(&format!("event type=0x{ty:x} window_event={we} raw={:02x?}", &ev[..24]));
+                        }
+                        match lc.on(ty, we) {
+                            Some(Life::Suspend) => {
+                                push_mark("suspend");
+                                if let Some(s) = session.take() {
+                                    log(&format!("suspend: stopping {} and unloading the decoder", s.slug));
+                                    resume_slug = Some(s.slug.clone());
+                                    s.stop();
+                                    app.player.loading = true;
+                                    app.player.status = "Paused".into();
+                                }
+                            }
+                            Some(Life::Resume) => {
+                                push_mark("resume");
+                                if let (Some(slug), Some(p)) = (resume_slug.take(), app.playing().map(|s| s.to_string())) {
+                                    if slug == p { log(&format!("resume: restarting {slug} at the live edge")); session = Some(start_session(&tune, &slug, now_ms(), &gate)); }
+                                }
+                                dirty = true;
+                            }
+                            None => {}
                         }
                     }
-                    0x200 => log(&format!("window event {:02x?}", &ev[..24])),
-                    _ => {}
+                }
+                match act {
+                    Action::None => {}
+                    Action::Redraw => dirty = true,
+                    Action::Play(slug) => {
+                        if let Some(s) = session.take() { s.stop(); }
+                        session = Some(start_session(&tune, &slug, now_ms(), &gate));
+                        dirty = true;
+                    }
+                    Action::Stop => { if let Some(s) = session.take() { log(&format!("stop {}", s.slug)); s.stop(); } resume_slug = None; dirty = true; }
+                    Action::Exit => { log("exit"); break 'main; }
                 }
             }
-            let osd = Instant::now() < osd_until || !ndl_ok;
-            let need = (osd != drawn_osd) || (stats_on && last_draw.elapsed() >= Duration::from_millis(1000)) || (osd && last_draw.elapsed() >= Duration::from_millis(1000));
-            if need {
-                if stats_on {
-                    let s = stats.lock().unwrap().clone();
-                    let line = format!("{} {}x{}  fed {} frames  stalls {}  abuf {:.0} ms  vq {}  A/V {}  clock {}  ahead {:.1} s",
-                        s.variant, s.width, s.height, s.fed_v, s.stalls, s.abuf_ms, s.vqueue, s.av_ms.map(|v| format!("{v:+.0} ms")).unwrap_or("-".into()), s.clock_src, s.buffered_ahead_ms as f64 / 1000.0);
-                    free(&mut stats_tex);
-                    stats_tex = text(ren, font, &line, white);
-                }
-                present(&title, &status, &stats_tex, osd, ndl_ok);
-                drawn_osd = osd;
-                last_draw = Instant::now();
-                frames += 1;
+            if let Some(s) = &session {
+                if last_sync.elapsed() >= Duration::from_millis(250) { last_sync = Instant::now(); if sync_player(&mut app, s) { dirty = true; } }
             }
-            SDL_Delay(20);
+            let osd = app.osd_visible();
+            if osd != osd_was { osd_was = osd; dirty = true; }
+            if app.toast.is_some() { dirty |= app.set_time(now_ms()); }
+            if dirty {
+                let t = Instant::now();
+                kick_ui::render::render(&app, &mut cv, &mut fonts);
+                let tr = t.elapsed().as_secs_f64() * 1000.0;
+                SDL_UpdateTexture(tex, std::ptr::null(), cv.px.as_ptr() as *const c_void, 1920 * 4);
+                SDL_RenderCopy(ren, tex, std::ptr::null(), std::ptr::null());
+                SDL_RenderPresent(ren);
+                let tt = t.elapsed().as_secs_f64() * 1000.0;
+                if first_frame { first_frame = false; push_mark("first UI frame"); log(&format!("first UI frame: render {tr:.1} ms, total {tt:.1} ms")); }
+                frames += 1; render_ms_sum += tt; render_ms_max = render_ms_max.max(tt);
+                dirty = false;
+            }
+            SDL_Delay(16);
         }
-        log(&format!("exit requested (back={back_seen}), ui redraws {frames}"));
-        stop.store(true, Ordering::Relaxed);
-        if let Some(f) = feeder { let _ = f.join(); }
-        let mut all = MARKS.lock().unwrap().clone();
-        all.extend(marks_arc.lock().unwrap().iter().cloned());
-        all.sort_by_key(|m| m.1);
-        let s = stats.lock().unwrap().clone();
-        let n = net.lock().unwrap().clone();
-        summary(t0_ms, &all, &s, &n, &res.lock().unwrap());
-        if ndl_ok { log(&format!("NDL_DirectMediaUnload -> {}", NDL_DirectMediaUnload())); }
-        NDL_DirectMediaQuit();
-        free(&mut title); free(&mut status); free(&mut stats_tex);
-        if !font.is_null() { TTF_CloseFont(font); }
-        if !font_big.is_null() { TTF_CloseFont(font_big); }
-        SDL_DestroyRenderer(ren); SDL_DestroyWindow(win); SDL_Quit();
+        log(&format!("ui frames {frames}, avg {:.1} ms, max {:.1} ms (render + upload + present)", render_ms_sum / frames.max(1) as f64, render_ms_max));
+        if let Some(s) = session.take() { s.stop(); }
+        if *NDL_LOCK.lock().unwrap() { NDL_DirectMediaQuit(); }
+        SDL_DestroyTexture(tex); SDL_DestroyRenderer(ren); SDL_DestroyWindow(win); SDL_Quit();
         log("clean exit");
     }
+    let _ = Key::Ok;
     0
 }

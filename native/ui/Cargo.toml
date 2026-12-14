@@ -1,0 +1,19 @@
+[package]
+name = "kick-ui"
+version = "0.4.0"
+edition = "2021"
+description = "Kick TV native UI kit: software canvas, fonts, focus engine, screens (renders the same pixels on the TV and in tests)"
+license = "MIT"
+
+[features]
+# uishot: render screens to PNG on a desktop for review, plus a frame-time bench
+shot = ["dep:png", "dep:jpeg-decoder"]
+
+[dependencies]
+fontdue = { version = "0.9", default-features = false, features = ["std", "hashbrown"] }
+png = { version = "0.17", optional = true }
+jpeg-decoder = { version = "0.3", optional = true, default-features = false }
+
+[[bin]]
+name = "uishot"
+required-features = ["shot"]

@@ -8,6 +8,3 @@ license = "MIT"
 [dependencies]
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 
-[profile.release]
-opt-level = "s"
-strip = true

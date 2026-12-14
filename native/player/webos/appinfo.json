@@ -1,10 +1,10 @@
 {
   "id": "com.tvcontrol.nativeplayer",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "vendor": "tvcontrol",
   "type": "native",
   "main": "kickplayer",
-  "title": "Kick Native Player",
+  "title": "Kick Native",
   "icon": "icon.png",
   "largeIcon": "largeIcon.png",
   "iconColor": "#53fc18",
