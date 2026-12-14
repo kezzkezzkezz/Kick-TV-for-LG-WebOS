@@ -1,8 +1,8 @@
-//! Text: LG system fonts rasterised with fontdue, glyphs cached per (face, char, size).
+//! Text: LG system fonts rasterised with ab_glyph (outlines are read per glyph on demand, so loading a 2.8 MB face is instant; fontdue parsed every glyph up front, 5 s per face on the TV), glyphs cached per (face, char, size).
 //! Fallback: DroidSansFallback for CJK and other scripts the Latin face lacks (loaded on first miss).
 //! Characters no face has (most emoji) are drawn as a thin box, like the TV's own SDL_ttf.
 use crate::canvas::{Argb, Canvas, Rect};
-use fontdue::{Font, FontSettings, Metrics};
+use ab_glyph::{point, Font as _, FontVec, GlyphId, PxScale, ScaleFont};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -15,10 +15,14 @@ const FALLBACK: usize = 3;
 
 pub struct Fonts {
     dir: PathBuf,
-    faces: Vec<Option<Font>>,
+    faces: Vec<Option<FontVec>>,
     fallback_tried: bool,
     cache: HashMap<(usize, char, u16), (Metrics, Vec<u8>)>,
 }
+
+/// Rasterised glyph geometry (pixels, y down from the baseline).
+#[derive(Clone, Copy)]
+pub struct Metrics { width: usize, height: usize, xmin: i32, top: i32, advance_width: f32 }
 
 /// Font folders to try: $KICK_FONTS, then the TV's /usr/share/fonts.
 pub fn font_dirs() -> Vec<PathBuf> {
@@ -28,9 +32,31 @@ pub fn font_dirs() -> Vec<PathBuf> {
     v
 }
 
-fn load(path: &Path) -> Option<Font> {
+fn load(path: &Path) -> Option<FontVec> {
     let bytes = std::fs::read(path).ok()?;
-    Font::from_bytes(bytes, FontSettings { scale: 40.0, ..Default::default() }).ok()
+    FontVec::try_from_vec(bytes).ok()
+}
+
+/// ab_glyph's PxScale is ascent+descent tall; the UI sizes are em sizes (as in CSS and SDL_ttf).
+fn em_scale(f: &FontVec, size: u16) -> PxScale { match f.units_per_em() { Some(u) if u > 0.0 => PxScale::from(size as f32 * f.height_unscaled() / u), _ => PxScale::from(size as f32) } }
+
+fn has(f: &FontVec, ch: char) -> bool { f.glyph_id(ch) != GlyphId(0) }
+
+fn rasterize(f: &FontVec, ch: char, size: u16) -> (Metrics, Vec<u8>) {
+    let sc = em_scale(f, size);
+    let id = f.glyph_id(ch);
+    let advance_width = f.as_scaled(sc).h_advance(id);
+    let g = id.with_scale_and_position(sc, point(0.0, 0.0));
+    match f.outline_glyph(g) {
+        Some(o) => {
+            let b = o.px_bounds();
+            let (w, h) = ((b.max.x - b.min.x).ceil() as usize, (b.max.y - b.min.y).ceil() as usize);
+            let mut bmp = vec![0u8; w * h];
+            o.draw(|x, y, c| { let i = y as usize * w + x as usize; if (x as usize) < w && (y as usize) < h { bmp[i] = (c.clamp(0.0, 1.0) * 255.0 + 0.5) as u8; } });
+            (Metrics { width: w, height: h, xmin: b.min.x.floor() as i32, top: b.min.y.floor() as i32, advance_width }, bmp)
+        }
+        None => (Metrics { width: 0, height: 0, xmin: 0, top: 0, advance_width }, vec![]),
+    }
 }
 
 impl Fonts {
@@ -41,7 +67,7 @@ impl Fonts {
         Err("LG_Smart_UI fonts not found (set KICK_FONTS)".into())
     }
     pub fn load_from(dir: &Path) -> Result<Fonts, String> {
-        let mut faces: Vec<Option<Font>> = FACE_FILES.iter().map(|f| load(&dir.join(f))).collect();
+        let mut faces: Vec<Option<FontVec>> = FACE_FILES.iter().map(|f| load(&dir.join(f))).collect();
         if faces[0].is_none() { return Err(format!("cannot load {}", dir.join(FACE_FILES[0]).display())); }
         faces.push(None);
         Ok(Fonts { dir: dir.to_path_buf(), faces, fallback_tried: false, cache: HashMap::new() })
@@ -50,22 +76,22 @@ impl Fonts {
     fn face_for(&mut self, w: Weight, ch: char) -> Option<usize> {
         let mut i = w as usize;
         if self.faces[i].is_none() { i = 0; }
-        if self.faces[i].as_ref().map(|f| f.lookup_glyph_index(ch) != 0).unwrap_or(false) || ch == ' ' { return Some(i); }
+        if self.faces[i].as_ref().map(|f| has(f, ch)).unwrap_or(false) || ch == ' ' { return Some(i); }
         if !self.fallback_tried {
             self.fallback_tried = true;
             self.faces[FALLBACK] = load(&self.dir.join(FALLBACK_FILE));
         }
-        if self.faces[FALLBACK].as_ref().map(|f| f.lookup_glyph_index(ch) != 0).unwrap_or(false) { return Some(FALLBACK); }
+        if self.faces[FALLBACK].as_ref().map(|f| has(f, ch)).unwrap_or(false) { return Some(FALLBACK); }
         None
     }
 
     fn glyph(&mut self, face: usize, ch: char, size: u16) -> &(Metrics, Vec<u8>) {
         let faces = &self.faces;
-        self.cache.entry((face, ch, size)).or_insert_with(|| faces[face].as_ref().unwrap().rasterize(ch, size as f32))
+        self.cache.entry((face, ch, size)).or_insert_with(|| rasterize(faces[face].as_ref().unwrap(), ch, size))
     }
 
     pub fn ascent(&self, size: u16) -> i32 {
-        self.faces[0].as_ref().and_then(|f| f.horizontal_line_metrics(size as f32)).map(|m| m.ascent.round() as i32).unwrap_or(size as i32)
+        self.faces[0].as_ref().map(|f| f.as_scaled(em_scale(f, size)).ascent().round() as i32).unwrap_or(size as i32)
     }
     /// Line height used for layout.
     pub fn line_h(&self, size: u16) -> i32 { (size as f32 * 1.25).round() as i32 }
@@ -94,7 +120,7 @@ impl Fonts {
                     let m = g.0;
                     if m.width > 0 {
                         let gx = (pen + m.xmin as f32).round() as i32;
-                        let gy = base - m.ymin - m.height as i32;
+                        let gy = base + m.top;
                         cv.mask(gx, gy, m.width as i32, m.height as i32, &g.1, c);
                     }
                     pen += m.advance_width;

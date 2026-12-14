@@ -1,11 +1,11 @@
-# Kick TV native app (milestone N1 on the N3 player)
+# Kick TV native app (milestone N1 on the N3 player, v0.4.1)
 
 The native Rust Kick app for rooted LG webOS 5 TVs. It has no JS, Python or Node. Version 0.4.0 adds the app shell and UI kit (N1) on top of the N3 player, plus player hardening:
 
 - **UI (`ui/`, crate `kick-ui`):** the screens are drawn in software into one 1920x1080 ARGB canvas.
   - The TV uploads the canvas to an SDL streaming texture with blending off, so transparent pixels show the video plane.
   - The same pixels can be written to PNG on any machine (`uishot`), so the screenshots match the TV exactly.
-  - Text uses fontdue with the TV's own LG Smart UI fonts and DroidSansFallback for CJK. They are read at run time from `/usr/share/fonts` (or `KICK_FONTS`) and never packed or committed. Emoji are dropped because the TV has no colour emoji font.
+  - Text uses ab_glyph (outlines are read per glyph) with the TV's own LG Smart UI fonts and DroidSansFallback for CJK. They are read at run time from `/usr/share/fonts` (or `KICK_FONTS`) and never packed or committed. Emoji are dropped because the TV has no colour emoji font.
 - **Screens (fake data until N2):** a sidebar with Following, Browse, Categories and Search, plus a Channel page, the player overlay and an exit dialog.
   - **Following:** live and offline sections.
   - **Browse:** category chips and a 4-column grid.
@@ -70,7 +70,24 @@ Headless start-up check against the simulator (no TV, no tokens):
   - TV numbers are in the test plan.
 - **TV build:** compiles for `armv7-unknown-linux-gnueabi.2.28` (2.3 MB stripped). Not run on the TV in this milestone.
 
-## On-TV test plan (next session; nothing below was run yet)
+## On-TV step 1 results (14 Dec 2026, TV under load, nothing on screen changed)
+
+The ARM `uishot` ran from `/tmp` over the root shell while the TV was playing Kick in the web app (load average about 38, WebAppMgr at about 180% CPU):
+
+- **PNG renders:** 8 of 16 screens rendered on the TV are pixel-identical to the box renders (with the first fontdue build).
+- **fontdue was too slow on the TV:** it parses every glyph when a font loads. Loading the 3 LG faces took **16.5 s**, and warm frames took 80 to 370 ms (exit dialog 322 ms). That failed the targets.
+- **Fix in 0.4.1, ab_glyph:** it reads outlines per glyph, so font load is **45 ms**. Together with an integer alpha-blend, warm frames are now 9 to 60 ms (Browse 55 ms, OSD 60 ms, exit dialog 85 ms), so the targets (warm under 60 ms, dialog under 150 ms) are met under that load. Glyph shapes differ from fontdue by at most 1 intensity step on a handful of pixels.
+
+## On-TV bursts (`scripts/ontv.sh`)
+
+`scripts/ontv.sh` runs the plan below as short bursts. Each burst records the foreground app and the channel being watched (the daemon's `playing.slug`), arms a watchdog that restores the TV even if the shell dies, runs one test with a `runsecs` safety net, then relaunches `com.tvcontrol.kick` with `{"play": "<slug>"}` (or the previous app).
+
+- **Launch params for tests:** `keys` (scripted remote keys, e.g. `wait1000,down,ok,back`, `play:<slug>`), `url_file` (HLS URL read from a file, for the simulator), `preload`, `runsecs`.
+- **Subcommands:** `record`, `install <ipk-path>`, `nav`, `start <pairs>`, `fmt` (simulator: 1080p then 720p, rate-guess check), `susp` (Home while playing, then relaunch), `back`, `restore`, `remove`.
+- **Simulator:** run `BIND=0.0.0.0 python3 scripts/livesim.py 8899 <dir>` on the PC (segments from `scripts/livesim-gen.sh`).
+- **Log lines:** `key->present N ms` per scripted or real key, plus the raw SDL window and app events.
+
+## On-TV test plan
 
 Before starting:
 

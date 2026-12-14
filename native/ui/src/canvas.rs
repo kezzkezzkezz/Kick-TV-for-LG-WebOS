@@ -46,17 +46,12 @@ impl Canvas {
         let inv = 255 - sa;
         if da == 255 {
             // opaque destination: the common case, no alpha division
-            let ch = |s: u32, dd: u32| (s * sa + dd * inv + 127) / 255;
-            self.px[i] = 0xff00_0000 | ch((c >> 16) & 255, (d >> 16) & 255) << 16 | ch((c >> 8) & 255, (d >> 8) & 255) << 8 | ch(c & 255, d & 255);
+            self.px[i] = blend_opaque(c, d, sa, inv);
             return;
         }
         let oa = sa + (da * inv + 127) / 255;
         if oa == 0 { self.px[i] = 0; return; }
-        let ch = |s: u32, dd: u32| ((s * sa * 255 + dd * da * inv) / (oa * 255)).min(255);
-        let r = ch((c >> 16) & 255, (d >> 16) & 255);
-        let g = ch((c >> 8) & 255, (d >> 8) & 255);
-        let b = ch(c & 255, d & 255);
-        self.px[i] = oa << 24 | r << 16 | g << 8 | b;
+        self.px[i] = blend_px(c, d, sa);
     }
 
     pub fn fill_rect(&mut self, r: Rect, c: Argb) {
@@ -67,7 +62,16 @@ impl Canvas {
             for y in y0..y1 { let o = (y * self.w) as usize; self.px[o + x0 as usize..o + x1 as usize].fill(c); }
         } else if c >> 24 == 0 {
         } else {
-            for y in y0..y1 { for x in x0..x1 { self.blend(x, y, c, 255); } }
+            // translucent fill: per-pixel source-over, with the opaque-destination fast path inline
+            let sa = c >> 24;
+            let inv = 255 - sa;
+            for y in y0..y1 {
+                let o = (y * self.w) as usize;
+                for p in &mut self.px[o + x0 as usize..o + x1 as usize] {
+                    let d = *p;
+                    if d >> 24 == 255 { *p = blend_opaque(c, d, sa, inv); } else { *p = blend_px(c, d, sa); }
+                }
+            }
         }
     }
 
@@ -184,4 +188,24 @@ mod tests {
         let edge = c.px[(3 * 40 + 3) as usize] >> 24;
         assert!(edge < 255);
     }
+}
+
+#[inline(always)]
+fn div255(x: u32) -> u32 { let t = x + 128; (t + (t >> 8)) >> 8 }
+
+/// Source colour c with alpha sa over an opaque destination d.
+#[inline(always)]
+fn blend_opaque(c: u32, d: u32, sa: u32, inv: u32) -> u32 {
+    let ch = |s: u32, dd: u32| div255(s * sa + dd * inv);
+    0xff00_0000 | ch((c >> 16) & 255, (d >> 16) & 255) << 16 | ch((c >> 8) & 255, (d >> 8) & 255) << 8 | ch(c & 255, d & 255)
+}
+
+/// General source-over of colour c (alpha sa) onto d (any alpha), straight alpha.
+fn blend_px(c: u32, d: u32, sa: u32) -> u32 {
+    let da = d >> 24;
+    let inv = 255 - sa;
+    let oa = sa + (da * inv + 127) / 255;
+    if oa == 0 { return 0; }
+    let ch = |s: u32, dd: u32| ((s * sa * 255 + dd * da * inv) / (oa * 255)).min(255);
+    oa << 24 | ch((c >> 16) & 255, (d >> 16) & 255) << 16 | ch((c >> 8) & 255, (d >> 8) & 255) << 8 | ch(c & 255, d & 255)
 }

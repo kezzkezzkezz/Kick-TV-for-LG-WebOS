@@ -28,4 +28,4 @@ class H(http.server.BaseHTTPRequestHandler):
         if os.path.exists(f):
             return self.send(200, open(f, "rb").read(), "video/mp2t")
         self.send(404, b"no", "text/plain")
-http.server.ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1]) if len(sys.argv) > 1 else 8899), H).serve_forever()
+http.server.ThreadingHTTPServer((os.environ.get("BIND", "127.0.0.1"), int(sys.argv[1]) if len(sys.argv) > 1 else 8899), H).serve_forever()

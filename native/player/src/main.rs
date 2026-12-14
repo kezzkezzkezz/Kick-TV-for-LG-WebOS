@@ -6,6 +6,8 @@ mod aac;
 mod h264;
 mod hls;
 #[cfg_attr(not(feature = "tv"), allow(dead_code))]
+mod keyscript;
+#[cfg_attr(not(feature = "tv"), allow(dead_code))]
 mod life;
 mod player;
 mod session;
@@ -57,12 +59,14 @@ pub struct Tune {
     pub preload: bool,
     /// Headless only: simulated decoder load time.
     pub sim_load_ms: u64,
+    /// On-TV test aid: scripted remote keys (see keyscript.rs).
+    pub keys: Option<String>,
 }
 
 impl Default for Tune {
     fn default() -> Self {
         Tune { slug: String::new(), url: None, daemon: "127.0.0.1:8787".into(), height: 1080, start_back: 2, vlead_ms: 0.0, alead_ms: 250.0,
-            vclock_audio: true, runsecs: 0.0, headless: false, vqueue: 480, log_path: None, preload: true, sim_load_ms: 1800 }
+            vclock_audio: true, runsecs: 0.0, headless: false, vqueue: 480, log_path: None, preload: true, sim_load_ms: 1800, keys: None }
     }
 }
 
@@ -79,6 +83,7 @@ impl Tune {
             "vclock" => self.vclock_audio = v != "wall",
             "runsecs" => self.runsecs = v.parse().unwrap_or(self.runsecs),
             "log" => self.log_path = Some(v.into()),
+            "keys" => self.keys = Some(v.to_string()),
             "preload" => self.preload = !matches!(v, "0" | "false" | "no"),
             "sim_load_ms" => self.sim_load_ms = v.parse().unwrap_or(self.sim_load_ms),
             _ => {}
@@ -97,7 +102,7 @@ impl Tune {
             let a = &args[i];
             if a.starts_with('{') {
                 // webOS passes launch params as a JSON string in argv[1]
-                for k in ["slug", "height", "runsecs", "preload"] {
+                for k in ["slug", "height", "runsecs", "preload", "keys", "url_file"] {
                     if let Some(v) = hls::json_str(a, k) { t.set(k, &v); }
                     else if let Some(v) = json_num(a, k) { t.set(k, &v); }
                 }

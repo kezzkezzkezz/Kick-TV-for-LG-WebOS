@@ -244,6 +244,10 @@ pub fn run(tune: Tune, stop: Arc<AtomicBool>, t0_ms: u64) -> i32 {
         let mut last_sync = Instant::now() - Duration::from_secs(1);
         let (mut frames, mut render_ms_max, mut render_ms_sum) = (0u64, 0f64, 0f64);
         let mut first_frame = true;
+        let mut script = tune.keys.as_deref().map(crate::keyscript::Script::new);
+        if script.is_some() { log("key script active"); }
+        let mut key_at: Option<Instant> = None;
+        let (mut lat_n, mut lat_sum, mut lat_max) = (0u64, 0f64, 0f64);
         'main: while !stop.load(Ordering::Relaxed) {
             app.set_time(now_ms());
             while SDL_PollEvent(&mut ev) != 0 {
@@ -255,7 +259,7 @@ pub fn run(tune: Tune, stop: Arc<AtomicBool>, t0_ms: u64) -> i32 {
                         let (sc, sym) = key_of(&ev);
                         let k = key_from_lg(sc, sym);
                         log(&format!("KEY down scancode={sc} sym=0x{sym:x} -> {k:?}"));
-                        if let Some(k) = k { act = app.handle(k); }
+                        if let Some(k) = k { key_at = Some(Instant::now()); act = app.handle(k); }
                     }
                     0x301 => {}
                     _ => {
@@ -297,6 +301,20 @@ pub fn run(tune: Tune, stop: Arc<AtomicBool>, t0_ms: u64) -> i32 {
                     Action::Exit => { log("exit"); break 'main; }
                 }
             }
+            if let Some(sc) = script.as_mut() {
+                if let Some(step) = sc.poll(Instant::now()) {
+                    log(&format!("SCRIPT {step:?}"));
+                    key_at = Some(Instant::now());
+                    let act = match step { crate::keyscript::Step::Key(k) => app.handle(k), crate::keyscript::Step::Play(s) => app.open_player(&s), crate::keyscript::Step::Wait(_) => Action::None };
+                    match act {
+                        Action::Redraw => dirty = true,
+                        Action::Play(slug) => { if let Some(s) = session.take() { s.stop(); } session = Some(start_session(&tune, &slug, now_ms(), &gate)); dirty = true; }
+                        Action::Stop => { if let Some(s) = session.take() { log(&format!("stop {}", s.slug)); s.stop(); } resume_slug = None; dirty = true; }
+                        Action::Exit => { log("exit"); break 'main; }
+                        Action::None => {}
+                    }
+                }
+            }
             if let Some(s) = &session {
                 if last_sync.elapsed() >= Duration::from_millis(250) { last_sync = Instant::now(); if sync_player(&mut app, s) { dirty = true; } }
             }
@@ -313,10 +331,16 @@ pub fn run(tune: Tune, stop: Arc<AtomicBool>, t0_ms: u64) -> i32 {
                 let tt = t.elapsed().as_secs_f64() * 1000.0;
                 if first_frame { first_frame = false; push_mark("first UI frame"); log(&format!("first UI frame: render {tr:.1} ms, total {tt:.1} ms")); }
                 frames += 1; render_ms_sum += tt; render_ms_max = render_ms_max.max(tt);
+                if let Some(k) = key_at.take() {
+                    let l = k.elapsed().as_secs_f64() * 1000.0;
+                    lat_n += 1; lat_sum += l; lat_max = lat_max.max(l);
+                    log(&format!("key->present {l:.1} ms (render {tr:.1} ms)"));
+                }
                 dirty = false;
             }
             SDL_Delay(16);
         }
+        if lat_n > 0 { log(&format!("key->present over {lat_n} keys: avg {:.1} ms, max {:.1} ms", lat_sum / lat_n as f64, lat_max)); }
         log(&format!("ui frames {frames}, avg {:.1} ms, max {:.1} ms (render + upload + present)", render_ms_sum / frames.max(1) as f64, render_ms_max));
         if let Some(s) = session.take() { s.stop(); }
         if *NDL_LOCK.lock().unwrap() { NDL_DirectMediaQuit(); }

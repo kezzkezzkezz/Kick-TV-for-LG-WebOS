@@ -1,6 +1,6 @@
 [package]
 name = "kickplayer"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2021"
 description = "Kick TV native app (milestone N1 app shell + hardened N3 player): kick-ui screens, HLS + MPEG-TS demux, NDL hardware H.264, symphonia AAC"
 license = "MIT"
@@ -9,10 +9,10 @@ license = "MIT"
 default = ["tv"]
 # "tv" links the TV's SDL2, SDL2_ttf and libNDL_directmedia. Build without it (--no-default-features)
 # to run the headless pipeline (network + demux + AAC decode + pacing) on a desktop.
-tv = ["dep:kick-ui"]
+tv = []
 
 [dependencies]
 ureq = { version = "2.12", default-features = false, features = ["tls"] }
 symphonia = { version = "0.5", default-features = false, features = ["aac"] }
-kick-ui = { path = "../ui", optional = true }
+kick-ui = { path = "../ui" }
 
