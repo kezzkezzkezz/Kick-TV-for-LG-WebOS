@@ -35,6 +35,10 @@ The native Rust Kick app for rooted LG webOS 5 TVs. It has no JS, Python or Node
 - **Loop timings (for the TV):** every pass of poll+handle, apply, render, texture upload, present and the 16 ms delay is timed; a pass over 300 ms logs `SLOW <phase>: N ms` and the exit summary lists the slowest pass per phase. Reason: Kierran's session on the TV logged one Down key that took 38 s to reach the screen (render itself 40 ms) and nothing said where the time went.
 - **Box test:** `kickplayer --shots DIR --daemon HOST:PORT --scene n5` against a signed-out daemon and one whose data file holds a fake OAuth block (the send path stops at "Nothing is playing on the TV", so nothing reaches Kick).
 
+## Installing on the TV: use a plain path
+
+luna://com.webos.appInstallService/dev/install with "ipkUrl":"/tmp/np060.ipk" installed 0.6.0. The same file given as file:///tmp/np060.ipk or served over http:// failed with errorCode -5, ipk verified failed. The 0.5.0 IPK that had installed earlier failed the same way through file://, so the package itself was not the cause. The "downgrade": true field in the status messages also appears on installs that succeed. scripts/ontv.sh install now refuses a file:// URL.
+
 ## 0.5.1: Browse scrolls as one page
 
 Kierran's report from the TV: on Browse the category chips stayed put and the tiles scrolled over them (chip text showed through the gaps between tile columns). Now the title, the chip row and the tiles scroll up and out together, the same way the web app's Browse works (its chips sit inside the scroller). Following's title scrolls with its content too. \`ui/tests/walk.rs\` (\`browse_chips_scroll_away_with_the_tiles\`) fails on 0.5.0's render and passes now; \`uishot\` has two scrolled-Browse scenes (17, 18).

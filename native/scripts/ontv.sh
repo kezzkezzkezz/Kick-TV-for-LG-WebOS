@@ -73,7 +73,12 @@ extract() { # name
 
 case "$1" in
   record) record; echo "daemon: $(curl -s -m 3 -o /dev/null -w '%{http_code}' http://127.0.0.1:8787/)"; ;;
-  install)
+  install) # $2 = IPK URL. Use a plain TV path such as /tmp/np060.ipk: on 15 Dec, file:///tmp/... and http:// URLs
+    # failed with "ipk verified failed" (-5) while the same file installed from its plain path.
+    case "$2" in
+      file://*) echo "install: use the plain path, not file:// (this TV rejected file:// with ipk verified failed)"; exit 1 ;;
+      http://*|https://*) echo "install: note: an http URL failed on this TV on 15 Dec; prefer a plain path such as /tmp/np060.ipk" ;;
+    esac
     record
     $LS luna://com.webos.appInstallService/dev/install "{\"id\":\"$APP\",\"ipkUrl\":\"$2\",\"subscribe\":true}" >$B/install.log 2>&1 &
     IP=$!; sleep 25; kill $IP 2>/dev/null
