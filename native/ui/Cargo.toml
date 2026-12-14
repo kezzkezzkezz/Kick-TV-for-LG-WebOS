@@ -1,6 +1,6 @@
 [package]
 name = "kick-ui"
-version = "0.5.1"
+version = "0.6.0"
 edition = "2021"
 description = "Kick TV native UI kit: software canvas, fonts, focus engine, screens (renders the same pixels on the TV and in tests)"
 license = "MIT"
@@ -16,6 +16,8 @@ serde_json = "1"
 png = "0.17"
 jpeg-decoder = { version = "0.3", default-features = false }
 image-webp = "0.2"
+# QR codes for the sign-in screen (pure Rust, no dependencies)
+qrcodegen = "1.8"
 
 [[bin]]
 name = "uishot"

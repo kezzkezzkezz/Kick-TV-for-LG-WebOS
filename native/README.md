@@ -1,4 +1,4 @@
-# Kick TV native app (milestone N2: real data + chat, on the N3 player, v0.5.0)
+# Kick TV native app (milestone N5: account, sign-in QR and chat send, on N2 real data and the N3 player, v0.6.0)
 
 The native Rust Kick app for rooted LG webOS 5 TVs. It has no JS, Python or Node. Version 0.4.0 adds the app shell and UI kit (N1) on top of the N3 player, plus player hardening:
 
@@ -27,6 +27,13 @@ The native Rust Kick app for rooted LG webOS 5 TVs. It has no JS, Python or Node
   - Resume restarts the same channel at the live edge if the player is still open.
   - All window/app events are logged raw, so the offsets can be checked on the TV.
 - **Sessions (`session.rs`):** each play is a session: sink preload, then the network, then the pacer. Stopping it (Back, suspend, a new channel) joins it and unloads the decoder.
+
+## N5: Account, sign-in QR and chat send (v0.6.0)
+
+- **Account** is the fifth sidebar item. It shows three status rows from getState (Kick app keys saved, Kick sign-in, session token for follows) and a QR code for the daemon's phone page (`url` from getState, for example http://10.1.1.252:8787). That page is where the Kick Client ID/Secret and "Sign in with Kick" already live, so the daemon needed no change. The screen updates by itself over /events when the phone finishes; OK asks again. `qr.rs` wraps the pure-Rust `qrcodegen` crate (integer module size, quiet zone 4). The decoded QR in the box screenshots matches the address.
+- **Chat send:** while watching, YELLOW opens a keyboard over the lower left (letters, digits, `. , ! ? ' - : @ # /`, Shift, Space, Del, Send; the remote's digit keys and desktop letters also type; RED deletes, GREEN sends, BLUE clears, Back closes). It calls `/rpc/sendChat`. A refusal keeps the draft and shows the reason under the input; success closes it with a toast (the message comes back through the chat socket like everyone else's). Signed out, YELLOW shows a toast that points at Account.
+- **Loop timings (for the TV):** every pass of poll+handle, apply, render, texture upload, present and the 16 ms delay is timed; a pass over 300 ms logs `SLOW <phase>: N ms` and the exit summary lists the slowest pass per phase. Reason: Kierran's session on the TV logged one Down key that took 38 s to reach the screen (render itself 40 ms) and nothing said where the time went.
+- **Box test:** `kickplayer --shots DIR --daemon HOST:PORT --scene n5` against a signed-out daemon and one whose data file holds a fake OAuth block (the send path stops at "Nothing is playing on the TV", so nothing reaches Kick).
 
 ## 0.5.1: Browse scrolls as one page
 
@@ -67,7 +74,7 @@ Not in git: `sysroot/` (the TV's `libSDL2`, `libSDL2_ttf` and `libNDL_directmedi
 
     rustup target add armv7-unknown-linux-gnueabi
     ./scripts/build.sh                                   # -> pkg/com.tvcontrol.nativeplayer_<ver>_arm.ipk
-    cargo test --workspace --no-default-features         # 57 tests: canvas, text, focus, app + data flow, data parsing, images, chat, emoji, daemon client, h264, life, pacer, demux, aac, hls
+    cargo test --workspace --no-default-features         # 65 tests: canvas, text, focus, app + data flow, data parsing, images, chat, emoji, daemon client, h264, life, pacer, demux, aac, hls
     (cd ../daemon && cargo test)                         # 43 daemon tests, incl. channelBatch
     KICK_FONTS=/path/to/lg-fonts cargo run --release -p kick-ui --features shot --bin uishot -- shots/ --video-bg frame.jpg
     KICK_FONTS=/path/to/lg-fonts cargo run --release -p kick-ui --features shot --bin uishot -- --bench 20

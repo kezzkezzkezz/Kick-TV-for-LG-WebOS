@@ -205,6 +205,14 @@ fn sync_player(app: &mut App, sess: &Session) -> bool {
     before != (app.player.loading, app.player.error.clone(), app.player.status.clone(), app.player.stats.clone())
 }
 
+/// Loop phases, for finding stalls on the TV: each phase's slowest pass, and a log line for any pass over 300 ms
+/// (once a key took 38 s to reach the screen while the UI itself rendered in 40 ms).
+const PHASES: [&str; 6] = ["poll+handle", "apply", "render", "upload", "present", "delay"];
+fn note(ph: &mut [f64; 6], i: usize, ms: f64) {
+    if ms > ph[i] { ph[i] = ms; }
+    if ms > 300.0 { log(&format!("SLOW {}: {ms:.0} ms", PHASES[i])); }
+}
+
 pub fn run(tune: Tune, stop: Arc<AtomicBool>, t0_ms: u64) -> i32 {
     push_mark("process start");
     *APPID.lock().unwrap() = std::env::var("APPID").unwrap_or_else(|_| "com.tvcontrol.nativeplayer".into());
@@ -251,8 +259,10 @@ pub fn run(tune: Tune, stop: Arc<AtomicBool>, t0_ms: u64) -> i32 {
         let mut key_at: Option<Instant> = None;
         let mut chat_drawn = Instant::now();
         let (mut lat_n, mut lat_sum, mut lat_max) = (0u64, 0f64, 0f64);
+        let mut ph = [0f64; 6];
         'main: while !stop.load(Ordering::Relaxed) {
             app.set_time(now_ms());
+            let t_poll = Instant::now();
             while SDL_PollEvent(&mut ev) != 0 {
                 let ty = u32::from_ne_bytes([ev[0], ev[1], ev[2], ev[3]]);
                 let mut act = Action::None;
@@ -304,6 +314,7 @@ pub fn run(tune: Tune, stop: Arc<AtomicBool>, t0_ms: u64) -> i32 {
                     Action::Exit => { log("exit"); break 'main; }
                 }
             }
+            note(&mut ph, 0, t_poll.elapsed().as_secs_f64() * 1000.0);
             if let Some(sc) = script.as_mut() {
                 if let Some(step) = sc.poll(Instant::now()) {
                     log(&format!("SCRIPT {step:?}"));
@@ -322,9 +333,11 @@ pub fn run(tune: Tune, stop: Arc<AtomicBool>, t0_ms: u64) -> i32 {
                 if last_sync.elapsed() >= Duration::from_millis(250) { last_sync = Instant::now(); if sync_player(&mut app, s) { dirty = true; } }
             }
             // daemon replies, images, chat; then hand new requests to the backend
+            let t_apply = Instant::now();
             for _ in 0..64 {
                 match backend.rx.try_recv() { Ok(r) => { if app.apply(r) { dirty = true; } } Err(_) => break }
             }
+            note(&mut ph, 1, t_apply.elapsed().as_secs_f64() * 1000.0);
             // chat lines arrive in bursts: redraw at most 4 times a second for them
             if app.chat.dirty && app.playing().is_some() && chat_drawn.elapsed() >= Duration::from_millis(250) { app.chat.dirty = false; chat_drawn = Instant::now(); if app.chat.visible { dirty = true; } }
             for r in app.take_out() { backend.send(r); }
@@ -337,9 +350,14 @@ pub fn run(tune: Tune, stop: Arc<AtomicBool>, t0_ms: u64) -> i32 {
                 kick_ui::render::render(&app, &mut cv, &mut fonts);
                 for w in app.imgs.take_wants() { backend.image(w); }
                 let tr = t.elapsed().as_secs_f64() * 1000.0;
+                note(&mut ph, 2, tr);
+                let t_up = Instant::now();
                 SDL_UpdateTexture(tex, std::ptr::null(), cv.px.as_ptr() as *const c_void, 1920 * 4);
+                note(&mut ph, 3, t_up.elapsed().as_secs_f64() * 1000.0);
+                let t_pr = Instant::now();
                 SDL_RenderCopy(ren, tex, std::ptr::null(), std::ptr::null());
                 SDL_RenderPresent(ren);
+                note(&mut ph, 4, t_pr.elapsed().as_secs_f64() * 1000.0);
                 let tt = t.elapsed().as_secs_f64() * 1000.0;
                 if first_frame { first_frame = false; push_mark("first UI frame"); log(&format!("first UI frame: render {tr:.1} ms, total {tt:.1} ms")); }
                 frames += 1; render_ms_sum += tt; render_ms_max = render_ms_max.max(tt);
@@ -350,8 +368,11 @@ pub fn run(tune: Tune, stop: Arc<AtomicBool>, t0_ms: u64) -> i32 {
                 }
                 dirty = false;
             }
+            let t_d = Instant::now();
             SDL_Delay(16);
+            note(&mut ph, 5, t_d.elapsed().as_secs_f64() * 1000.0);
         }
+        log(&format!("slowest pass per phase (ms): {}", PHASES.iter().zip(ph.iter()).map(|(n, m)| format!("{n} {m:.0}")).collect::<Vec<_>>().join("  ")));
         if lat_n > 0 { log(&format!("key->present over {lat_n} keys: avg {:.1} ms, max {:.1} ms", lat_sum / lat_n as f64, lat_max)); }
         log(&format!("ui frames {frames}, avg {:.1} ms, max {:.1} ms (render + upload + present)", render_ms_sum / frames.max(1) as f64, render_ms_max));
         if let Some(s) = session.take() { s.stop(); }

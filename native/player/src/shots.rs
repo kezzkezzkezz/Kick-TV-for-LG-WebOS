@@ -51,6 +51,44 @@ pub fn run(dir: &str, daemon: &str, video_bg: Option<&str>, scene: &str) -> i32 
         rig.shot(dir, "n2-90-daemon-down", None);
         return 0;
     }
+    if scene == "n5" {
+        // N5: the Account screen, chat compose and what a refused send looks like. Run it against a daemon that is signed out
+        // and one that is signed in (shots are named by the daemon's state).
+        rig.pump(Duration::from_secs(40), |a| a.data.have_state && !a.data.browse_loading && !a.data.categories.is_empty());
+        let tag = if rig.app.data.account.oauth { "in" } else { "out" };
+        log(&format!("account: {:?}", rig.app.data.account));
+        rig.keys(&[Back, Down, Down, Down, Down, Right]);
+        rig.shot(dir, &format!("n5-{tag}-1-account"), None);
+        let slug = rig.app.data.browse.iter().find(|s| s.live).map(|s| s.slug.clone()).unwrap_or_else(|| "xqc".into());
+        rig.app.layers.clear();
+        rig.app.open_channel(&slug);
+        rig.pump(Duration::from_secs(15), |a| a.data.details.contains_key(&slug));
+        let _ = rig.app.handle(Key::Ok);
+        rig.app.player.loading = false;
+        rig.app.player.status = "1080p60  ·  live  ·  OK for stats  ·  Right: chat  ·  Back to return".into();
+        rig.pump(Duration::from_secs(45), |a| a.chat.lines.len() >= 14);
+        rig.app.player.osd_until_ms = 0;
+        rig.keys(&[Key::Yellow]);
+        if rig.app.compose.is_none() {
+            rig.shot(dir, &format!("n5-{tag}-2-yellow-signed-out-toast"), bg.as_ref());
+            return 0;
+        }
+        // spaces via the keyboard's Space key
+        rig.app.compose.as_mut().unwrap().text.clear();
+        for (i, w) in ["hello", "from", "the", "tv"].iter().enumerate() {
+            if i > 0 { rig.app.compose.as_mut().unwrap().idx = kick_ui::app::COMPOSE_KEYS.iter().position(|k| *k == "space").unwrap(); rig.keys(&[Key::Ok]); }
+            for ch in w.chars() { rig.keys(&[Key::Char(ch)]); }
+        }
+        rig.app.compose.as_mut().unwrap().idx = kick_ui::app::COMPOSE_KEYS.iter().position(|k| *k == "!").unwrap();
+        rig.keys(&[Key::Ok]);
+        rig.app.compose.as_mut().unwrap().idx = 7;
+        rig.shot(dir, &format!("n5-{tag}-2-compose"), bg.as_ref());
+        rig.keys(&[Key::Green]);
+        let got = rig.pump(Duration::from_secs(20), |a| a.compose.as_ref().map(|c| !c.sending).unwrap_or(true));
+        log(&format!("send answered: {got}, error {:?}", rig.app.compose.as_ref().and_then(|c| c.error.clone())));
+        rig.shot(dir, &format!("n5-{tag}-3-send-refused"), bg.as_ref());
+        return 0;
+    }
     let t0 = Instant::now();
     let ok = rig.pump(Duration::from_secs(40), |a| a.data.have_state && !a.data.categories.is_empty() && !a.data.browse_loading && a.data.following.iter().all(|s| s.loaded));
     log(&format!("initial load {} in {} ms: {} followed ({} live), {} browse, {} categories, {} images ({} KB)", if ok { "ok" } else { "TIMEOUT" }, t0.elapsed().as_millis(),

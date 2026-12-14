@@ -8,6 +8,7 @@ pub mod emoji;
 pub mod focus;
 pub mod images;
 pub mod net;
+pub mod qr;
 pub mod render;
 pub mod shot;
 pub mod text;

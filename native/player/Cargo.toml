@@ -1,6 +1,6 @@
 [package]
 name = "kickplayer"
-version = "0.5.1"
+version = "0.6.0"
 edition = "2021"
 description = "Kick TV native app (N2: real data from kick-daemon, chat overlay; N3 player): kick-ui screens, HLS + MPEG-TS demux, NDL hardware H.264, symphonia AAC"
 license = "MIT"

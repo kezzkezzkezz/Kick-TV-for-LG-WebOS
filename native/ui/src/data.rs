@@ -48,6 +48,8 @@ pub struct Data {
     pub browse_err: Option<String>,
     pub categories: Vec<Category>,
     pub signed_in: Option<String>,
+    /// Sign-in details from getState (Account screen, chat send).
+    pub account: Account,
     /// Fresh /rpc/channel replies by slug (channel page, player, chat ids).
     pub details: HashMap<String, Stream>,
     /// Kick search results for search_q.
@@ -164,6 +166,34 @@ pub fn parse_followed(state: &Value) -> Vec<Stream> {
         let name = c.get("name").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or(&slug).to_string();
         Some(Stream { name, pinned: c.get("pinned").and_then(Value::as_bool).unwrap_or(false), slug, ..Default::default() })
     }).collect()).unwrap_or_default()
+}
+
+/// What getState says about the Kick account: the phone sign-in address and how far sign-in got.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Account {
+    /// Kick OAuth sign-in done (chat can be sent).
+    pub oauth: bool,
+    /// A session token is stored (follows work).
+    pub session: bool,
+    /// Client ID and Secret are saved on the companion page.
+    pub has_keys: bool,
+    pub user: Option<String>,
+    /// Companion page on the TV, e.g. http://10.1.1.252:8787
+    pub url: String,
+}
+
+/// Shorten a message to n characters with an ellipsis.
+pub fn short(s: &str, n: usize) -> String { if s.chars().count() <= n { s.to_string() } else { format!("{}…", s.chars().take(n.saturating_sub(1)).collect::<String>()) } }
+
+pub fn parse_account(state: &Value) -> Account {
+    let st = state.get("state").unwrap_or(state);
+    let b = |k: &str| st.get(k).and_then(Value::as_bool).unwrap_or(false);
+    let user = st.get("user").and_then(|u| ["username", "name", "slug"].iter().find_map(|k| u.get(*k).and_then(Value::as_str).filter(|s| !s.is_empty()).map(String::from)));
+    Account {
+        oauth: b("signedIn"), session: b("hasSession"),
+        has_keys: st.get("clientId").and_then(Value::as_str).map(|s| !s.is_empty()).unwrap_or(false) && b("hasSecret"),
+        user, url: st.get("url").and_then(Value::as_str).unwrap_or("").to_string(),
+    }
 }
 
 /// Signed-in username from getState (user.username / user.name), if signed in.
@@ -313,6 +343,14 @@ mod tests {
         let b = Stream::from_json(&json!({"slug":"b","live":true,"thumb":"https://web.kick.com/api/v1/channels/9/thumbnail.jpeg?height=720"})).unwrap();
         assert_eq!(b.thumb, "https://web.kick.com/api/v1/channels/9/thumbnail.jpeg?height=360");
         assert_eq!(parse_categories(&json!({"categories":[{"name":"IRL","slug":"irl","viewers":5}]}))[0].viewers, 5);
+    }
+
+    #[test]
+    fn account_from_state() {
+        let a = parse_account(&json!({"state": {"signedIn": true, "hasSession": false, "clientId": "abc", "hasSecret": true, "user": {"name": "kezz"}, "url": "http://10.1.1.252:8787"}}));
+        assert_eq!(a, Account { oauth: true, session: false, has_keys: true, user: Some("kezz".into()), url: "http://10.1.1.252:8787".into() });
+        let a = parse_account(&json!({"signedIn": false, "clientId": "", "hasSecret": true}));
+        assert!(!a.oauth && !a.has_keys && a.user.is_none() && a.url.is_empty());
     }
 
     #[test]

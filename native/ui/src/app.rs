@@ -2,7 +2,7 @@
 //! Pure logic (no I/O): it queues requests in `out` and takes replies through `apply`, so it is unit-tested
 //! with key sequences and canned replies; render.rs draws whatever state this holds.
 use crate::chat::ChatView;
-use crate::data::{parse_categories, parse_followed, parse_streams, parse_user, Category, Data, NetState, Stream};
+use crate::data::{parse_account, parse_categories, parse_followed, parse_streams, parse_user, Category, Data, NetState, Stream};
 use crate::images::Images;
 use crate::net::{ChatEvent, Req, Res};
 use crate::focus::{grid, rows_move, Dir};
@@ -27,10 +27,10 @@ pub fn key_from_lg(scancode: i32, sym: i32) -> Option<Key> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Nav { Following, Browse, Categories, Search }
-pub const NAVS: [Nav; 4] = [Nav::Following, Nav::Browse, Nav::Categories, Nav::Search];
+pub enum Nav { Following, Browse, Categories, Search, Account }
+pub const NAVS: [Nav; 5] = [Nav::Following, Nav::Browse, Nav::Categories, Nav::Search, Nav::Account];
 impl Nav {
-    pub fn label(&self) -> &'static str { match self { Nav::Following => "Following", Nav::Browse => "Browse", Nav::Categories => "Categories", Nav::Search => "Search" } }
+    pub fn label(&self) -> &'static str { match self { Nav::Following => "Following", Nav::Browse => "Browse", Nav::Categories => "Categories", Nav::Search => "Search", Nav::Account => "Account" } }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -44,6 +44,22 @@ pub const CAT_COLS: usize = 6;
 pub const KB_COLS: usize = 7;
 pub const KB_KEYS: [&str; 39] = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z",
     "1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "space", "del", "clear"];
+
+pub const COMPOSE_COLS: usize = 10;
+/// Chat compose keyboard: letters, digits, punctuation, then Shift / Space / Del / Send.
+pub const COMPOSE_KEYS: [&str; 50] = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z",
+    "1", "2", "3", "4", "5", "6", "7", "8", "9", "0", ".", ",", "!", "?", "'", "-", ":", "@", "#", "/", "shift", "space", "del", "send"];
+pub const COMPOSE_MAX: usize = 200;
+
+/// Typing a chat message over the player (needs a Kick sign-in on the TV's daemon).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Compose {
+    pub text: String,
+    pub idx: usize,
+    pub shift: bool,
+    pub sending: bool,
+    pub error: Option<String>,
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct PlayerView {
@@ -79,6 +95,7 @@ pub struct App {
     pub out: Vec<Req>,
     pub imgs: Images,
     pub chat: ChatView,
+    pub compose: Option<Compose>,
     /// Category opened from Categories that is not one of the top chips.
     pub br_extra: Option<Category>,
     search_due: Option<u64>,
@@ -96,7 +113,7 @@ impl App {
         App { data, nav: Nav::Following, side: false, side_idx: 0, fol_idx: 0, br_chip: 0, br_in_chips: false, br_idx: 0, cat_idx: 0,
             query: String::new(), kb_idx: 0, in_results: false, res_idx: 0, layers: vec![], ch_btn: 0, dialog: None,
             player: PlayerView::default(), toast: None, now_ms: 0, out: vec![], imgs: Images::default(),
-            chat: ChatView { visible: true, ..Default::default() }, br_extra: None, search_due: None, last_refresh_ms: 0, chat_started: None }
+            chat: ChatView { visible: true, ..Default::default() }, compose: None, br_extra: None, search_due: None, last_refresh_ms: 0, chat_started: None }
     }
 
     /// Real data: an empty app that asks the daemon for everything.
@@ -133,6 +150,7 @@ impl App {
             Res::State(Ok(v)) => {
                 self.data.set_followed(parse_followed(&v));
                 self.data.signed_in = parse_user(&v);
+                self.data.account = parse_account(&v);
                 let want: Vec<String> = self.data.following.iter().filter(|s| !s.loaded).map(|s| s.slug.clone()).collect();
                 if !want.is_empty() { self.out.push(Req::Channels(want)); }
                 if self.last_refresh_ms == 0 { self.last_refresh_ms = self.now_ms.max(1); }
@@ -179,6 +197,20 @@ impl App {
                 true
             }
             Res::Image(k, img) => { self.imgs.insert(&k, img); true }
+            Res::ChatSent(r) => {
+                let Some(c) = self.compose.as_mut() else { return false };
+                match r {
+                    Ok(_) => { self.compose = None; self.toast("Message sent"); }
+                    Err(e) => {
+                        c.sending = false;
+                        let low = e.to_lowercase();
+                        c.error = Some(if low.contains("sign") || low.contains("token") || low.contains("401") || low.contains("access") { "Not signed in to Kick: open Account on the left".to_string() }
+                            else if low.contains("daemon down") { "The Kick service on the TV isn't answering".to_string() }
+                            else { crate::data::short(&e, 90) });
+                    }
+                }
+                true
+            }
             Res::Chat(slug, ev) => {
                 if slug != self.chat.slug { return false; }
                 match ev {
@@ -309,8 +341,15 @@ impl App {
     }
 
     fn handle_player(&mut self, k: Key) -> Action {
+        if self.compose.is_some() { return self.handle_compose(k); }
         match k {
+            Key::Yellow => {
+                if self.data.account.oauth { self.compose = Some(Compose::default()); }
+                else { self.toast("Sign in first: Account is in the left menu"); }
+                Action::Redraw
+            }
             Key::Back => {
+                self.compose = None;
                 self.layers.pop(); self.player = PlayerView::default();
                 if self.chat_started.take().is_some() { self.out.push(Req::ChatStop); }
                 Action::Stop
@@ -319,6 +358,40 @@ impl App {
             Key::Right | Key::Green | Key::Left => { self.chat.visible = !self.chat.visible; Action::Redraw }
             _ => { self.poke_osd(); Action::Redraw }
         }
+    }
+
+    fn handle_compose(&mut self, k: Key) -> Action {
+        let Some(c) = self.compose.as_mut() else { return Action::None };
+        if c.sending { if k == Key::Back { self.compose = None; return Action::Redraw; } return Action::None; }
+        c.error = None;
+        let push = |c: &mut Compose, t: &str| { if c.text.chars().count() < COMPOSE_MAX { if c.shift { c.text.push_str(&t.to_uppercase()); c.shift = false; } else { c.text.push_str(t); } } };
+        match k {
+            Key::Back => { self.compose = None; Action::Redraw }
+            Key::Char(ch) => { push(c, &ch.to_string()); Action::Redraw }
+            Key::Red => { c.text.pop(); Action::Redraw }
+            Key::Blue => { c.text.clear(); Action::Redraw }
+            Key::Green => self.send_compose(),
+            Key::Ok => match COMPOSE_KEYS[c.idx] {
+                "shift" => { c.shift = !c.shift; Action::Redraw }
+                "space" => { push(c, " "); Action::Redraw }
+                "del" => { c.text.pop(); Action::Redraw }
+                "send" => self.send_compose(),
+                t => { push(c, t); Action::Redraw }
+            },
+            _ => {
+                let Some(d) = Self::dir(k) else { return Action::None };
+                if let Some(i) = grid(c.idx, COMPOSE_COLS, COMPOSE_KEYS.len(), d) { c.idx = i; Action::Redraw } else { Action::None }
+            }
+        }
+    }
+
+    fn send_compose(&mut self) -> Action {
+        let Some(c) = self.compose.as_mut() else { return Action::None };
+        let text = c.text.split_whitespace().collect::<Vec<_>>().join(" ");
+        if text.is_empty() { c.error = Some("Type a message first".into()); return Action::Redraw; }
+        c.sending = true;
+        self.out.push(Req::SendChat(text));
+        Action::Redraw
     }
 
     fn handle_channel(&mut self, k: Key, slug: &str) -> Action {
@@ -423,6 +496,12 @@ impl App {
                 }
             }
             Nav::Search => self.handle_search(k),
+            Nav::Account => match k {
+                Key::Left => { self.side = true; Action::Redraw }
+                // OK re-checks the daemon right away (it also pushes changes over /events)
+                Key::Ok => { self.out.push(Req::State); self.toast("Checking…"); Action::Redraw }
+                _ => Action::None,
+            },
         }
     }
 
@@ -667,5 +746,95 @@ mod tests {
         a.apply(Res::Follow { slug: "rayj".into(), follow: true, result: Err("kick 401".into()) });
         assert!(!a.data.is_following("rayj"));
         assert!(a.toast.is_some());
+    }
+
+    fn signed_in_state() -> serde_json::Value {
+        serde_json::json!({"state": {"signedIn": true, "hasSession": true, "clientId": "id", "hasSecret": true, "user": {"username": "kezz"}, "url": "http://10.1.1.252:8787", "channels": []}})
+    }
+
+    #[test]
+    fn account_screen_shows_sign_in_state_from_the_daemon() {
+        let mut a = App::new(fake());
+        press(&mut a, &[Key::Back, Key::Down, Key::Down, Key::Down, Key::Down]);
+        assert_eq!(a.nav, Nav::Account);
+        a.handle(Key::Right); // into the content
+        assert!(!a.side);
+        a.out.clear();
+        a.handle(Key::Ok); // OK checks again
+        assert_eq!(a.take_out(), vec![Req::State]);
+        assert!(!a.data.account.oauth && a.data.account.url.is_empty());
+        a.apply(Res::State(Ok(signed_in_state())));
+        assert!(a.data.account.oauth && a.data.account.session && a.data.account.has_keys);
+        assert_eq!(a.data.account.user.as_deref(), Some("kezz"));
+        assert_eq!(a.data.account.url, "http://10.1.1.252:8787");
+        assert_eq!(a.data.signed_in.as_deref(), Some("kezz"));
+        assert_eq!(a.handle(Key::Left), Action::Redraw); // back to the sidebar
+        assert!(a.side);
+    }
+
+    fn open_fake_player(a: &mut App) { press(a, &[Key::Ok, Key::Ok]); assert!(a.playing().is_some()); a.out.clear(); }
+
+    #[test]
+    fn yellow_needs_a_sign_in_before_chat_can_be_typed() {
+        let mut a = App::new(fake());
+        open_fake_player(&mut a);
+        a.handle(Key::Yellow);
+        assert!(a.compose.is_none());
+        assert!(a.toast.as_ref().map(|t| t.0.contains("Sign in")).unwrap_or(false));
+    }
+
+    #[test]
+    fn compose_types_sends_and_handles_the_answer() {
+        let mut a = App::new(fake());
+        a.data.account = parse_account(&signed_in_state());
+        open_fake_player(&mut a);
+        a.handle(Key::Yellow);
+        assert!(a.compose.is_some());
+        // keys: shift then h (alphabet index 7), then the remote's letter keys, then space and number key
+        a.compose.as_mut().unwrap().idx = COMPOSE_KEYS.iter().position(|k| *k == "shift").unwrap();
+        a.handle(Key::Ok);
+        a.compose.as_mut().unwrap().idx = 7;
+        a.handle(Key::Ok);
+        press(&mut a, &[Key::Char('i'), Key::Char('!')]);
+        assert_eq!(a.compose.as_ref().unwrap().text, "Hi!");
+        // Down moves on the keyboard grid instead of leaving it
+        a.handle(Key::Down);
+        assert_eq!(a.compose.as_ref().unwrap().idx, 17);
+        // Green sends once; the same text is not sent twice while the answer is awaited
+        assert_eq!(a.handle(Key::Green), Action::Redraw);
+        assert_eq!(a.take_out(), vec![Req::SendChat("Hi!".into())]);
+        a.handle(Key::Green);
+        assert!(a.take_out().is_empty());
+        // refused: the draft and an error stay on screen
+        a.apply(Res::ChatSent(Err("rpc sendChat: Kick refused the message (401): bad token".into())));
+        let c = a.compose.as_ref().unwrap();
+        assert!(!c.sending && c.text == "Hi!" && c.error.as_deref().unwrap().contains("Not signed in"));
+        // accepted: composer closes, toast confirms
+        a.handle(Key::Green);
+        a.take_out();
+        a.apply(Res::ChatSent(Ok(serde_json::json!({}))));
+        assert!(a.compose.is_none());
+        assert_eq!(a.toast.as_ref().map(|t| t.0.as_str()), Some("Message sent"));
+    }
+
+    #[test]
+    fn compose_edits_back_and_limits() {
+        let mut a = App::new(fake());
+        a.data.account = parse_account(&signed_in_state());
+        open_fake_player(&mut a);
+        a.handle(Key::Yellow);
+        press(&mut a, &[Key::Char('a'), Key::Char('b'), Key::Red]);
+        assert_eq!(a.compose.as_ref().unwrap().text, "a");
+        a.handle(Key::Green); a.take_out(); // sending
+        a.handle(Key::Green);
+        a.compose.as_mut().unwrap().sending = false;
+        a.compose.as_mut().unwrap().text.clear();
+        a.handle(Key::Green); // empty
+        assert!(a.take_out().is_empty() && a.compose.as_ref().unwrap().error.is_some());
+        for _ in 0..(COMPOSE_MAX + 20) { a.handle(Key::Char('x')); }
+        assert_eq!(a.compose.as_ref().unwrap().text.chars().count(), COMPOSE_MAX);
+        assert_eq!(a.handle(Key::Back), Action::Redraw); // Back closes the composer, not the player
+        assert!(a.compose.is_none() && a.playing().is_some());
+        assert_eq!(a.handle(Key::Back), Action::Stop);
     }
 }

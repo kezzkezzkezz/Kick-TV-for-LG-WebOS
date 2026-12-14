@@ -21,6 +21,8 @@ pub enum Req {
     /// Start chat for the playing channel (chatConnection, 7TV, subscriber badges, Pusher socket)
     ChatStart { slug: String, channel_id: u64, user_id: u64, chatroom_id: u64 },
     ChatStop,
+    /// /rpc/sendChat: a message from the TV's signed-in Kick account to the channel the TV is playing
+    SendChat(String),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -42,6 +44,8 @@ pub enum Res {
     Search(String, Result<Value, String>),
     Follow { slug: String, follow: bool, result: Result<Value, String> },
     Image(String, Option<Img>),
+    /// Answer to SendChat
+    ChatSent(Result<Value, String>),
     /// Chat for slug
     Chat(String, ChatEvent),
 }

@@ -1,5 +1,5 @@
 //! Draws App state into the canvas at 1920x1080.
-use crate::app::{App, Layer, Nav, CARD_COLS, CAT_COLS, KB_COLS, KB_KEYS, NAVS};
+use crate::app::{App, Layer, Nav, CARD_COLS, CAT_COLS, COMPOSE_COLS, COMPOSE_KEYS, COMPOSE_MAX, KB_COLS, KB_KEYS, NAVS};
 use crate::canvas::{rgb, rgba, with_alpha, Argb, Canvas, Rect};
 use crate::chat::{Badge, ChatLine, Run};
 use crate::data::{fmt_count, NetState, Stream};
@@ -26,6 +26,7 @@ pub fn render(app: &App, cv: &mut Canvas, f: &mut Fonts) {
                 Nav::Browse => browse(app, cv, f),
                 Nav::Categories => categories(app, cv, f),
                 Nav::Search => search(app, cv, f),
+                Nav::Account => account(app, cv, f),
             }
             cv.set_clip(None);
         }
@@ -367,6 +368,7 @@ fn player(app: &App, cv: &mut Canvas, f: &mut Fonts, slug: &str) {
         f.draw_fit(cv, 128, H - 84, &app.player.status, Weight::Regular, 24, W - 256, TEXT2);
     }
     if app.chat.visible && app.player.error.is_none() { chat_panel(app, cv, f); }
+    if app.compose.is_some() && app.player.error.is_none() { compose_panel(app, cv, f); }
     if app.player.show_stats {
         if let Some(st) = &app.player.stats {
             let w = f.measure(st, Weight::Regular, 26).min(W - 160) + 48;
@@ -511,7 +513,7 @@ fn chat_panel(app: &App, cv: &mut Canvas, f: &mut Fonts) {
     let r = Rect::new(W - CHAT_W - 48, top, CHAT_W, bottom - top);
     cv.fill_round(r, 16, rgba(0, 0, 0, 165));
     f.draw(cv, r.x + 24, r.y + 14, "Chat", Weight::SemiBold, 26, TEXT);
-    let hint = if app.chat.lines.is_empty() { app.chat.status.clone() } else { "Right: hide chat".to_string() };
+    let hint = if app.chat.lines.is_empty() { app.chat.status.clone() } else if app.data.account.oauth { "Right: hide  ·  Yellow: type".to_string() } else { "Right: hide chat".to_string() };
     f.draw_fit(cv, r.x + 110, r.y + 18, &hint, Weight::Regular, 20, r.w - 134, TEXT3);
     let inner = Rect::new(r.x + 20, r.y + 60, r.w - 40, r.h - 76);
     cv.set_clip(Some(inner));
@@ -540,6 +542,115 @@ fn chat_panel(app: &App, cv: &mut Canvas, f: &mut Fonts) {
         if y < inner.y { break; }
     }
     cv.set_clip(None);
+}
+
+/// Sign-in QR: white card, dark modules, 4-module quiet zone, integer module size so edges stay sharp.
+fn qr_card(cv: &mut Canvas, f: &mut Fonts, x: i32, y: i32, side: i32, url: &str) {
+    cv.fill_round(Rect::new(x, y, side, side), 24, rgb(0xff, 0xff, 0xff));
+    let Some(q) = crate::qr::Qr::new(url) else {
+        f.draw(cv, x + 40, y + side / 2 - 20, "Address too long for a code", Weight::Regular, 24, rgb(0x20, 0x20, 0x20));
+        return;
+    };
+    let n = q.size as i32;
+    let m = ((side - 16) / (n + 8)).max(2);
+    let ox = x + (side - m * n) / 2;
+    let oy = y + (side - m * n) / 2;
+    let ink = rgb(0x0b, 0x0e, 0x0f);
+    for yy in 0..q.size { for xx in 0..q.size { if q.get(xx, yy) { cv.fill_rect(Rect::new(ox + xx as i32 * m, oy + yy as i32 * m, m, m), ink); } } }
+}
+
+fn account(app: &App, cv: &mut Canvas, f: &mut Fonts) {
+    let a = &app.data.account;
+    let sub = match (&a.user, a.oauth) { (Some(u), true) => format!("signed in as {u}"), _ => "not signed in".to_string() };
+    header(cv, f, "Account", &sub, 0);
+    let url = if a.url.is_empty() { "http://<TV address>:8787".to_string() } else { a.url.clone() };
+    // right: the QR for the phone page
+    let side = 520;
+    let qx = W - PAD - side;
+    qr_card(cv, f, qx, 168, side, &url);
+    let uw = f.measure(&url, Weight::SemiBold, 30);
+    f.draw(cv, qx + (side - uw) / 2, 168 + side + 24, &url, Weight::SemiBold, 30, TEXT);
+    let cap = "Open this on your phone (same Wi-Fi as the TV)";
+    let cw = f.measure(cap, Weight::Regular, 22);
+    f.draw(cv, qx + (side - cw) / 2, 168 + side + 70, cap, Weight::Regular, 22, TEXT3);
+    // left: status rows, then what to do
+    let lw = qx - CONTENT_X - 64;
+    let rows: [(&str, bool, &str, &str); 3] = [
+        ("Kick app keys", a.has_keys, "saved", "not saved yet"),
+        ("Kick sign-in", a.oauth, "signed in", "not signed in"),
+        ("Session for follows", a.session, "stored", "not stored"),
+    ];
+    for (i, (label, ok, yes, no)) in rows.iter().enumerate() {
+        let y = 184 + i as i32 * 84;
+        cv.fill_round(Rect::new(CONTENT_X, y, lw, 68), 12, CARD);
+        cv.fill_circle(CONTENT_X + 34, y + 34, 9, if *ok { GREEN } else { TEXT3 });
+        f.draw(cv, CONTENT_X + 64, y + 15, label, Weight::SemiBold, 28, TEXT);
+        let v = if *ok { *yes } else { *no };
+        let vw = f.measure(v, Weight::Regular, 28);
+        f.draw(cv, CONTENT_X + lw - 28 - vw, y + 15, v, Weight::Regular, 28, if *ok { TEXT } else { TEXT3 });
+    }
+    let mut y = 184 + 3 * 84 + 28;
+    let lines: Vec<String> = if a.oauth {
+        let who = a.user.clone().unwrap_or_else(|| "your Kick account".into());
+        let mut v = vec![format!("Signed in as {who}."), "While watching, press YELLOW to type a chat message.".to_string()];
+        if !a.session { v.push("Following from the TV also needs the session token step on the phone page.".to_string()); }
+        v.push("Sign out, or change the app keys, on the phone page.".to_string());
+        v
+    } else {
+        vec!["Sign in to chat and to follow channels from the TV.".to_string(),
+            "1.  Scan the code with your phone.".to_string(),
+            if a.has_keys { "2.  Your Kick app keys are saved already.".to_string() } else { "2.  Save your Kick app keys once (Client ID and Secret).".to_string() },
+            "3.  Press Sign in with Kick and approve. This screen updates by itself.".to_string()]
+    };
+    for (i, l) in lines.iter().enumerate() {
+        let first = i == 0;
+        for w in f.wrap(l, if first { Weight::SemiBold } else { Weight::Regular }, 28, lw, 3) { f.draw(cv, CONTENT_X, y, &w, if first { Weight::SemiBold } else { Weight::Regular }, 28, if first { TEXT } else { TEXT2 }); y += 40; }
+        y += 8;
+    }
+    f.draw(cv, CONTENT_X, H - 90, "OK: check again", Weight::Regular, 22, TEXT3);
+}
+
+/// Chat compose: a keyboard card over the lower left of the player (the chat panel stays visible on the right).
+fn compose_panel(app: &App, cv: &mut Canvas, f: &mut Fonts) {
+    let Some(c) = &app.compose else { return };
+    let (kw, kh, kg) = (108, 64, 8);
+    let kb_w = COMPOSE_COLS as i32 * (kw + kg) - kg;
+    let rows = ((COMPOSE_KEYS.len() + COMPOSE_COLS - 1) / COMPOSE_COLS) as i32;
+    let kb_h = rows * (kh + kg) - kg;
+    let (pw, ph) = (kb_w + 80, 40 + 36 + 84 + 40 + kb_h + 56);
+    let r = Rect::new(64, H - 48 - ph, pw, ph);
+    cv.fill_round(r, 22, rgba(0x12, 0x15, 0x18, 246));
+    let who = app.data.account.user.clone().map(|u| format!("Chat as {u}")).unwrap_or_else(|| "Chat".into());
+    f.draw(cv, r.x + 40, r.y + 26, &who, Weight::SemiBold, 26, TEXT);
+    let cnt = format!("{}/{}", c.text.chars().count(), COMPOSE_MAX);
+    let cw = f.measure(&cnt, Weight::Regular, 22);
+    f.draw(cv, r.right() - 40 - cw, r.y + 30, &cnt, Weight::Regular, 22, TEXT3);
+    let ib = Rect::new(r.x + 40, r.y + 66, kb_w, 76);
+    cv.fill_round(ib, 12, CARD);
+    if c.text.is_empty() { f.draw(cv, ib.x + 24, ib.y + 20, "Type a message", Weight::Regular, 30, TEXT3); }
+    else {
+        // the end of a long message stays visible
+        let t: String = if f.measure(&c.text, Weight::SemiBold, 30) > ib.w - 70 { let n = c.text.chars().count(); c.text.chars().skip(n.saturating_sub(48)).collect() } else { c.text.clone() };
+        let w = f.draw_fit(cv, ib.x + 24, ib.y + 20, &t, Weight::SemiBold, 30, ib.w - 60, TEXT);
+        if !c.sending { cv.fill_rect(Rect::new(ib.x + 28 + w, ib.y + 20, 3, 38), GREEN); }
+    }
+    if let Some(e) = &c.error { f.draw_fit(cv, r.x + 40, ib.bottom() + 8, e, Weight::Regular, 24, kb_w, rgb(0xff, 0x7a, 0x7a)); }
+    else if c.sending { f.draw(cv, r.x + 40, ib.bottom() + 8, "Sending…", Weight::Regular, 24, TEXT2); }
+    let ky = ib.bottom() + 48;
+    for (i, k) in COMPOSE_KEYS.iter().enumerate() {
+        let (rr, cc) = ((i / COMPOSE_COLS) as i32, (i % COMPOSE_COLS) as i32);
+        let rect = Rect::new(r.x + 40 + cc * (kw + kg), ky + rr * (kh + kg), kw, kh);
+        let focused = c.idx == i;
+        let on = *k == "shift" && c.shift;
+        let send = *k == "send";
+        cv.fill_round(rect, 10, if send { GREEN } else if focused { CARD_HI } else if on { rgb(0x22, 0x30, 0x1a) } else { CARD });
+        let label: String = match *k { "shift" => "Shift".into(), "space" => "Space".into(), "del" => "Del".into(), "send" => "Send".into(), t if c.shift => t.to_uppercase(), t => t.into() };
+        let size = if label.chars().count() > 1 { 22 } else { 30 };
+        let w = f.measure(&label, Weight::SemiBold, size);
+        f.draw(cv, rect.x + (kw - w) / 2, rect.y + (kh - f.line_h(size)) / 2, &label, Weight::SemiBold, size, if send { GREEN_INK } else if on { GREEN } else { TEXT });
+        if focused { focus_ring(cv, rect, 10); }
+    }
+    f.draw(cv, r.x + 40, r.bottom() - 44, "Red: delete   Green: send   Blue: clear   Back: close", Weight::Regular, 22, TEXT3);
 }
 
 fn dialog(cv: &mut Canvas, f: &mut Fonts, focus: usize) {

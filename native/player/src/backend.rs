@@ -133,6 +133,7 @@ fn handle(addr: &str, r: Req, tx: &Sender<Res>, batch: &AtomicU8) {
             let v = res_of(call("follow", json!({ "slug": slug, "name": name, "follow": follow })), tx);
             Res::Follow { slug, follow, result: v }
         }
+        Req::SendChat(text) => Res::ChatSent(res_of(call("sendChat", json!({ "content": text })), tx)),
         Req::ChatStart { .. } | Req::ChatStop => return,
     };
     let _ = tx.send(out);
