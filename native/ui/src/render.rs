@@ -1,7 +1,9 @@
 //! Draws App state into the canvas at 1920x1080.
 use crate::app::{App, Layer, Nav, CARD_COLS, CAT_COLS, KB_COLS, KB_KEYS, NAVS};
-use crate::canvas::{rgba, with_alpha, Argb, Canvas, Rect};
-use crate::data::{fmt_count, Stream};
+use crate::canvas::{rgb, rgba, with_alpha, Argb, Canvas, Rect};
+use crate::chat::{Badge, ChatLine, Run};
+use crate::data::{fmt_count, NetState, Stream};
+use crate::images::{Fit, Images, Img};
 use crate::focus::scroll_row;
 use crate::text::{Fonts, Weight};
 use crate::theme::*;
@@ -29,6 +31,7 @@ pub fn render(app: &App, cv: &mut Canvas, f: &mut Fonts) {
             cv.set_clip(None);
         }
     }
+    if app.top().is_none() || matches!(app.top(), Some(Layer::Channel(_))) { net_banner(app, cv, f); }
     if let Some(i) = app.dialog { dialog(cv, f, i); }
     if let Some((t, _)) = &app.toast { toast(cv, f, t); }
 }
@@ -57,21 +60,51 @@ fn sidebar(app: &App, cv: &mut Canvas, f: &mut Fonts) {
         if focused { focus_ring(cv, r, 12); }
     }
     let who = app.data.signed_in.clone().map(|u| format!("Signed in as {u}")).unwrap_or_else(|| "Not signed in".into());
-    f.draw(cv, 48, H - 84, &who, Weight::Regular, 24, TEXT3);
+    f.draw_fit(cv, 48, H - 84, &who, Weight::Regular, 24, SIDEBAR_W - 64, TEXT3);
 }
 
-/// Thumbnail placeholder until N2 loads real thumbnails: tinted panel with the channel's initial.
-fn thumb(cv: &mut Canvas, f: &mut Fonts, r: Rect, s: &Stream, rad: i32) {
-    let base = if s.live { tint(&s.slug) } else { rgba(0x20, 0x23, 0x27, 255) };
-    cv.fill_round(r, rad, base);
-    cv.set_clip(Some(Rect::new(r.x.max(SIDEBAR_W * 0), r.y, r.w, r.h)));
-    cv.fill_vgrad(Rect::new(r.x, r.y + r.h / 2, r.w, r.h / 2), rgba(0, 0, 0, 0), rgba(0, 0, 0, 110));
-    cv.set_clip(None);
-    let init: String = s.name.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default();
+/// Daemon unreachable: a banner over whatever is cached, retried in the background.
+fn net_banner(app: &App, cv: &mut Canvas, f: &mut Fonts) {
+    let NetState::Down(_) = &app.data.net else { return };
+    let t = "Kick service on the TV isn't answering. Showing saved data, retrying…";
+    let w = f.measure(t, Weight::SemiBold, 26) + 64;
+    let r = Rect::new(W - PAD - w, 40, w, 60);
+    cv.fill_round(r, 30, rgba(0x4a, 0x12, 0x12, 240));
+    cv.fill_circle(r.x + 30, r.y + 30, 7, LIVE);
+    f.draw(cv, r.x + 48, r.y + 14, t, Weight::SemiBold, 26, TEXT);
+}
+
+fn initial(s: &Stream) -> String { s.name.chars().find(|c| c.is_alphanumeric()).map(|c| c.to_uppercase().to_string()).unwrap_or_default() }
+
+/// Round avatar: the image when loaded, else a tinted circle with the initial.
+fn avatar(cv: &mut Canvas, f: &mut Fonts, imgs: &Images, cx: i32, cy: i32, rad: i32, s: &Stream) {
+    if let Some(img) = imgs.get(&s.avatar, rad * 2, rad * 2, Fit::Cover) { cv.blit(cx - rad, cy - rad, &img, rad); return; }
+    cv.fill_circle(cx, cy, rad, if s.live { tint(&s.slug) } else { rgba(0x33, 0x37, 0x3c, 255) });
+    let size = (rad as f32 * 0.9) as u16;
+    let init = initial(s);
+    let w = f.measure(&init, Weight::SemiBold, size);
+    f.draw(cv, cx - w / 2, cy - f.line_h(size) / 2, &init, Weight::SemiBold, size, TEXT);
+}
+
+/// Live thumbnail (image when loaded, tinted placeholder with the initial until then); offline: avatar.
+fn thumb(cv: &mut Canvas, f: &mut Fonts, imgs: &Images, r: Rect, s: &Stream, rad: i32) {
+    let img = if s.live { imgs.get(&s.thumb, r.w, r.h, Fit::Cover) } else { None };
+    let init = initial(s);
+    if let Some(img) = &img {
+        cv.blit(r.x, r.y, img, rad);
+    } else {
+        let base = if s.live { tint(&s.slug) } else { rgba(0x20, 0x23, 0x27, 255) };
+        cv.fill_round(r, rad, base);
+        if s.live {
+            cv.fill_vgrad(Rect::new(r.x, r.y + r.h / 2, r.w, r.h / 2), rgba(0, 0, 0, 0), rgba(0, 0, 0, 110));
+        }
+    }
     if s.live {
-        let size = (r.h as f32 * 0.55) as u16;
-        let w = f.measure(&init, Weight::Bold, size);
-        f.draw(cv, r.x + (r.w - w) / 2, r.y + (r.h - f.line_h(size)) / 2, &init, Weight::Bold, size, rgba(255, 255, 255, 46));
+        if img.is_none() {
+            let size = (r.h as f32 * 0.55) as u16;
+            let w = f.measure(&init, Weight::Bold, size);
+            f.draw(cv, r.x + (r.w - w) / 2, r.y + (r.h - f.line_h(size)) / 2, &init, Weight::Bold, size, rgba(255, 255, 255, 46));
+        }
         let lw = f.measure("LIVE", Weight::Bold, 20) + 20;
         cv.fill_round(Rect::new(r.x + 14, r.y + 14, lw, 32), 6, LIVE);
         f.draw(cv, r.x + 24, r.y + 15, "LIVE", Weight::Bold, 20, TEXT);
@@ -81,25 +114,25 @@ fn thumb(cv: &mut Canvas, f: &mut Fonts, r: Rect, s: &Stream, rad: i32) {
         f.draw(cv, r.x + 24, r.bottom() - 45, &vt, Weight::SemiBold, 20, TEXT);
     } else {
         let rad = (r.h / 4).min(56);
-        cv.fill_circle(r.x + r.w / 2, r.y + r.h / 2, rad, rgba(0x33, 0x37, 0x3c, 255));
-        let size = (rad as f32 * 0.9) as u16;
-        let w = f.measure(&init, Weight::SemiBold, size);
-        f.draw(cv, r.x + (r.w - w) / 2, r.y + r.h / 2 - f.line_h(size) / 2, &init, Weight::SemiBold, size, TEXT2);
+        avatar(cv, f, imgs, r.x + r.w / 2, r.y + r.h / 2, rad, s);
     }
 }
 
-fn card(cv: &mut Canvas, f: &mut Fonts, x: i32, y: i32, s: &Stream, focused: bool) {
+fn card(cv: &mut Canvas, f: &mut Fonts, imgs: &Images, x: i32, y: i32, s: &Stream, focused: bool) {
     let r = Rect::new(x, y, CARD_W, CARD_H);
     if y > H || y + CARD_H < 0 { return; }
     cv.fill_round(r, RADIUS, CARD);
-    thumb(cv, f, Rect::new(x, y, CARD_W, THUMB_H), s, RADIUS);
+    thumb(cv, f, imgs, Rect::new(x, y, CARD_W, THUMB_H), s, RADIUS);
     let tx = x + 20; let tw = CARD_W - 40;
     if s.live {
-        f.draw_fit(cv, tx, y + THUMB_H + 16, &s.title, Weight::SemiBold, 26, tw, TEXT);
-        f.draw_fit(cv, tx, y + THUMB_H + 56, &format!("{}  ·  {}", s.name, s.category), Weight::Regular, 22, tw, TEXT2);
+        let title = if s.title.trim().is_empty() { s.name.clone() } else { s.title.clone() };
+        f.draw_fit(cv, tx, y + THUMB_H + 16, &title, Weight::SemiBold, 26, tw, TEXT);
+        let sub = if s.category.is_empty() { s.name.clone() } else { format!("{}  ·  {}", s.name, s.category) };
+        f.draw_fit(cv, tx, y + THUMB_H + 56, &sub, Weight::Regular, 22, tw, TEXT2);
     } else {
         f.draw_fit(cv, tx, y + THUMB_H + 16, &s.name, Weight::SemiBold, 26, tw, TEXT);
-        f.draw(cv, tx, y + THUMB_H + 56, "Offline", Weight::Regular, 22, TEXT3);
+        let sub = if !s.loaded { "Checking…" } else if s.missing { "Channel not found" } else { "Offline" };
+        f.draw(cv, tx, y + THUMB_H + 56, sub, Weight::Regular, 22, TEXT3);
     }
     if focused { focus_ring(cv, r, RADIUS); }
 }
@@ -108,7 +141,8 @@ fn following(app: &App, cv: &mut Canvas, f: &mut Fonts) {
     let (items, rows, cols, nlive) = app.following_layout();
     header(cv, f, "Following", &format!("{} live  ·  {} followed", nlive, items.len()));
     if items.is_empty() {
-        f.draw(cv, CONTENT_X, 200, "Follow channels from Browse or Search and they show up here.", Weight::Regular, 30, TEXT2);
+        let t = if !app.data.have_state { if matches!(app.data.net, NetState::Down(_)) { "Can't reach the Kick service yet." } else { "Loading your channels…" } } else { "Follow channels from Browse or Search and they show up here." };
+        f.draw(cv, CONTENT_X, 200, t, Weight::Regular, 30, TEXT2);
         return;
     }
     let focus = app.fol_idx.min(items.len() - 1);
@@ -134,7 +168,7 @@ fn following(app: &App, cv: &mut Canvas, f: &mut Fonts) {
         f.draw(cv, CONTENT_X + w + 14, y, &(items.len() - nlive).to_string(), Weight::SemiBold, 30, TEXT3);
     }
     for (i, s) in items.iter().enumerate() {
-        card(cv, f, CONTENT_X + cols[i] as i32 * (CARD_W + GAP), row_y(rows[i]) + offy, s, !app.side && i == focus);
+        card(cv, f, &app.imgs, CONTENT_X + cols[i] as i32 * (CARD_W + GAP), row_y(rows[i]) + offy, s, !app.side && i == focus);
     }
 }
 
@@ -153,15 +187,21 @@ fn browse(app: &App, cv: &mut Canvas, f: &mut Fonts) {
         x += w + 16;
     }
     let focus = app.br_idx.min(items.len().saturating_sub(1));
+    if items.is_empty() {
+        let t = if app.data.browse_loading { "Loading live channels…".to_string() } else if let Some(e) = &app.data.browse_err { format!("Couldn't load Browse ({e}). Retrying when the service answers.") } else { "Nobody is live here right now.".to_string() };
+        f.draw(cv, CONTENT_X, 280, &t, Weight::Regular, 30, TEXT2);
+    }
     let first = scroll_row(0, focus / CARD_COLS, 2).max(if focus / CARD_COLS >= 2 { focus / CARD_COLS - 1 } else { 0 });
     for (i, s) in items.iter().enumerate() {
         let row = (i / CARD_COLS) as i32 - first as i32;
-        card(cv, f, CONTENT_X + (i % CARD_COLS) as i32 * (CARD_W + GAP), 268 + row * ROW_PITCH, s, !app.side && !app.br_in_chips && i == focus);
+        if row < -1 || row > 3 { continue; }
+        card(cv, f, &app.imgs, CONTENT_X + (i % CARD_COLS) as i32 * (CARD_W + GAP), 268 + row * ROW_PITCH, s, !app.side && !app.br_in_chips && i == focus);
     }
 }
 
 fn categories(app: &App, cv: &mut Canvas, f: &mut Fonts) {
     header(cv, f, "Categories", &format!("{} categories", app.data.categories.len()));
+    if app.data.categories.is_empty() { f.draw(cv, CONTENT_X, 200, "Loading categories…", Weight::Regular, 30, TEXT2); }
     let gap = 28;
     let w = (CONTENT_W - gap * (CAT_COLS as i32 - 1)) / CAT_COLS as i32;
     let h = w * 4 / 3;
@@ -217,19 +257,19 @@ fn search(app: &App, cv: &mut Canvas, f: &mut Fonts) {
         f.draw(cv, rx, 172, "Results appear as you type", Weight::Regular, 28, TEXT3);
         return;
     }
-    let lbl = format!("{} result{}", res.len(), if res.len() == 1 { "" } else { "s" });
+    let searching = app.data.search_loading && app.data.search_q != app.query.trim();
+    let lbl = if searching { "Searching Kick…".to_string() } else { format!("{} result{}", res.len(), if res.len() == 1 { "" } else { "s" }) };
     f.draw(cv, rx, 172, &lbl, Weight::SemiBold, 28, TEXT2);
-    if res.is_empty() { f.draw(cv, rx, 230, "No channels match. Kick search arrives with N2.", Weight::Regular, 26, TEXT3); }
-    for (i, s) in res.iter().take(7).enumerate() {
-        let r = Rect::new(rx, 236 + i as i32 * 112, rw, 96);
+    if res.is_empty() && !searching { f.draw(cv, rx, 230, "No channels match.", Weight::Regular, 26, TEXT3); }
+    let first = app.res_idx.saturating_sub(6);
+    for (k, s) in res.iter().skip(first).take(7).enumerate() {
+        let i = k + first;
+        let r = Rect::new(rx, 236 + k as i32 * 112, rw, 96);
         let focused = !app.side && app.in_results && app.res_idx == i;
         cv.fill_round(r, 12, if focused { CARD_HI } else { CARD });
-        cv.fill_circle(r.x + 54, r.y + 48, 30, if s.live { tint(&s.slug) } else { rgba(0x33, 0x37, 0x3c, 255) });
-        let init: String = s.name.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default();
-        let iw = f.measure(&init, Weight::SemiBold, 28);
-        f.draw(cv, r.x + 54 - iw / 2, r.y + 48 - f.line_h(28) / 2, &init, Weight::SemiBold, 28, TEXT);
-        f.draw(cv, r.x + 104, r.y + 12, &s.name, Weight::SemiBold, 28, TEXT);
-        let sub = if s.live { format!("{}  ·  {}", s.category, s.title) } else { format!("Offline  ·  {} followers", fmt_count(s.followers)) };
+        avatar(cv, f, &app.imgs, r.x + 54, r.y + 48, 30, s);
+        f.draw_fit(cv, r.x + 104, r.y + 12, &s.name, Weight::SemiBold, 28, r.w - 230, TEXT);
+        let sub = if s.live && !s.category.is_empty() { format!("{}  ·  {}", s.category, s.title) } else if s.live { format!("Live  ·  {} followers", fmt_count(s.followers)) } else { format!("Offline  ·  {} followers", fmt_count(s.followers)) };
         f.draw_fit(cv, r.x + 104, r.y + 52, &sub, Weight::Regular, 22, r.w - 230, TEXT2);
         if s.live {
             cv.fill_round(Rect::new(r.right() - 100, r.y + 32, 76, 32), 6, LIVE);
@@ -262,19 +302,19 @@ fn channel(app: &App, cv: &mut Canvas, f: &mut Fonts, slug: &str) {
         return;
     };
     let pv = Rect::new(96, 112, 1056, 594);
-    thumb(cv, f, pv, &s, 18);
+    thumb(cv, f, &app.imgs, pv, &s, 18);
     let x = pv.right() + 72;
     let cw = W - x - 96;
-    cv.fill_circle(x + 48, 160, 48, tint(&s.slug));
-    let init: String = s.name.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default();
-    let iw = f.measure(&init, Weight::Bold, 44);
-    f.draw(cv, x + 48 - iw / 2, 160 - f.line_h(44) / 2, &init, Weight::Bold, 44, TEXT);
+    avatar(cv, f, &app.imgs, x + 48, 160, 48, &s);
     f.draw_fit(cv, x + 120, 112, &s.name, Weight::Bold, 48, cw - 120, TEXT);
-    f.draw(cv, x + 120, 176, &format!("{} followers", fmt_count(s.followers)), Weight::Regular, 26, TEXT2);
+    let fol = if s.followers > 0 { format!("{} followers", fmt_count(s.followers)) } else if s.loaded { String::new() } else { "Loading…".into() };
+    f.draw(cv, x + 120, 176, &fol, Weight::Regular, 26, TEXT2);
     let mut y = 262;
     if s.live {
         let bw = badge_live(cv, f, x, y);
-        f.draw(cv, x + bw + 18, y + 2, &format!("{} viewers  ·  live for {}", fmt_count(s.viewers), s.uptime), Weight::SemiBold, 26, TEXT);
+        let up = s.uptime_at(app.now_ms);
+        let info = if up.is_empty() { format!("{} viewers", fmt_count(s.viewers)) } else { format!("{} viewers  ·  live for {up}", fmt_count(s.viewers)) };
+        f.draw(cv, x + bw + 18, y + 2, &info, Weight::SemiBold, 26, TEXT);
         y += 66;
         for l in f.wrap(&s.title, Weight::SemiBold, 34, cw, 3) { f.draw(cv, x, y, &l, Weight::SemiBold, 34, TEXT); y += f.line_h(34); }
         y += 12;
@@ -284,7 +324,7 @@ fn channel(app: &App, cv: &mut Canvas, f: &mut Fonts, slug: &str) {
         y += 56;
         f.draw(cv, x, y, "We'll show it in Following when it goes live.", Weight::Regular, 28, TEXT3);
     }
-    let following = app.data.following.iter().any(|f| f.slug == slug);
+    let following = app.data.is_following(slug);
     let by = pv.bottom() - 76;
     let mut bx = x;
     if s.live { bx += button(cv, f, bx, by, "Watch", true, app.ch_btn == 0) + 24; }
@@ -322,6 +362,7 @@ fn player(app: &App, cv: &mut Canvas, f: &mut Fonts, slug: &str) {
         f.draw_fit(cv, 128, H - 130, &title, Weight::Regular, 30, W - 256, TEXT);
         f.draw_fit(cv, 128, H - 84, &app.player.status, Weight::Regular, 24, W - 256, TEXT2);
     }
+    if app.chat.visible && app.player.error.is_none() { chat_panel(app, cv, f); }
     if app.player.show_stats {
         if let Some(st) = &app.player.stats {
             let w = f.measure(st, Weight::Regular, 26).min(W - 160) + 48;
@@ -329,6 +370,172 @@ fn player(app: &App, cv: &mut Canvas, f: &mut Fonts, slug: &str) {
             f.draw_fit(cv, 88, 68, st, Weight::Regular, 26, W - 200, TEXT);
         }
     }
+}
+
+const CHAT_W: i32 = 520;
+const CHAT_SIZE: u16 = 24;
+const CHAT_LH: i32 = 34;
+const EMOTE_H: i32 = 30;
+const EMOJI_H: i32 = 26;
+const BADGE_H: i32 = 22;
+
+enum Item { Img(std::rc::Rc<Img>), Gap(i32), Badge(std::rc::Rc<Img>), Word(String, Weight, Argb, i32) }
+
+/// Procedural role badges (the web app's inline SVGs), rendered once per size and cached in Images.
+fn role_badge(imgs: &Images, f: &mut Fonts, kind: &str) -> Option<std::rc::Rc<Img>> {
+    let key = format!("role:{kind}:{BADGE_H}");
+    if let Some(i) = imgs.local(&key) { return Some(i); }
+    let s = BADGE_H;
+    let mut c = Canvas::new(s, s);
+    let k = s as f32 / 18.0;
+    let p = |pts: &[(f32, f32)]| -> Vec<(f32, f32)> { pts.iter().map(|(x, y)| (x * k, y * k)).collect() };
+    let white = rgba(255, 255, 255, 255);
+    let star = [(9.0, 3.8), (10.6, 7.1), (14.2, 7.6), (11.6, 10.1), (12.2, 13.7), (9.0, 12.0), (5.8, 13.7), (6.4, 10.1), (3.8, 7.6), (7.4, 7.1)];
+    let text_badge = |c: &mut Canvas, f: &mut Fonts, bg: Argb, t: &str, ink: Argb| {
+        c.fill_round(Rect::new(0, 0, s, s), (4.0 * k) as i32, bg);
+        let size = if t.len() > 1 { (s as f32 * 0.42) as u16 } else { (s as f32 * 0.62) as u16 };
+        let w = f.measure(t, Weight::Bold, size);
+        f.draw(c, (s - w) / 2, (s - f.line_h(size)) / 2, t, Weight::Bold, size, ink);
+    };
+    match kind {
+        "broadcaster" => {
+            c.fill_round(Rect::new(0, 0, s, s), (4.0 * k) as i32, rgb(0xE9, 0x11, 0x3C));
+            c.fill_round(Rect::new((3.0 * k) as i32, (5.0 * k) as i32, (8.5 * k) as i32, (8.0 * k) as i32), (1.5 * k) as i32, white);
+            c.fill_poly(&p(&[(12.5, 8.0), (15.5, 6.0), (15.5, 12.0), (12.5, 10.0)]), white);
+        }
+        "moderator" => {
+            c.fill_poly(&p(&[(9.0, 1.5), (15.5, 3.9), (15.5, 8.5), (14.2, 12.6), (9.0, 16.5), (3.8, 12.6), (2.5, 8.5), (2.5, 3.9)]), rgb(0x2F, 0xBF, 0x4A));
+            c.stroke_poly(&p(&[(5.4, 9.2), (7.8, 11.6), (12.6, 6.8)]), 2.0 * k, white);
+        }
+        "vip" => {
+            c.fill_poly(&p(&[(9.0, 1.8), (16.2, 7.2), (9.0, 16.2), (1.8, 7.2)]), rgb(0xF3, 0x2F, 0xD0));
+            c.fill_poly(&p(&[(5.2, 7.2), (12.8, 7.2), (9.0, 13.4)]), rgb(0xFF, 0xB6, 0xF0));
+        }
+        "og" => text_badge(&mut c, f, rgb(0x3A, 0x41, 0x47), "OG", white),
+        "founder" => { c.fill_circle(s / 2, s / 2, (8.0 * k) as i32, rgb(0xF5, 0xB4, 0x00)); c.fill_poly(&p(&star), white); }
+        "verified" => { c.fill_circle(s / 2, s / 2, (8.0 * k) as i32, rgb(0x3B, 0x9B, 0xFF)); c.stroke_poly(&p(&[(5.2, 9.3), (7.7, 11.8), (12.8, 6.7)]), 2.0 * k, white); }
+        "subscriber" => { c.fill_round(Rect::new(0, 0, s, s), (4.0 * k) as i32, GREEN); c.fill_poly(&p(&star), BG); }
+        "sub_gifter" => {
+            let (lo, hi) = (rgb(0xA9, 0x6B, 0xFF), rgb(0xC7, 0x9B, 0xFF));
+            c.fill_rect(Rect::new((2.5 * k) as i32, (7.0 * k) as i32, (13.0 * k) as i32, (9.0 * k) as i32), lo);
+            c.fill_rect(Rect::new((1.5 * k) as i32, (4.8 * k) as i32, (15.0 * k) as i32, (3.0 * k) as i32), hi);
+            c.fill_rect(Rect::new((8.0 * k) as i32, (4.8 * k) as i32, (2.0 * k).ceil() as i32, (11.2 * k) as i32), white);
+        }
+        "staff" | "sidekick" => text_badge(&mut c, f, GREEN, "K", BG),
+        "trainwreckstv" => text_badge(&mut c, f, rgb(0xFF, 0x7A, 0x00), "TW", white),
+        _ => return None,
+    }
+    imgs.put_local(&key, Img { w: s, h: s, px: c.px });
+    imgs.local(&key)
+}
+
+/// One chat line as layout items (badges, name, words, emotes, emoji).
+fn chat_items(imgs: &Images, f: &mut Fonts, l: &ChatLine) -> Vec<Item> {
+    let mut v = vec![];
+    for b in &l.badges {
+        let img = match b {
+            Badge::Role(k) => role_badge(imgs, f, k),
+            Badge::Image { url, fallback } => match imgs.get(url, BADGE_H * 2, BADGE_H, Fit::Height) {
+                Some(i) => Some(i),
+                None if imgs.failed(url, BADGE_H * 2, BADGE_H, Fit::Height) => fallback.as_deref().and_then(|k| role_badge(imgs, f, k)),
+                None => { v.push(Item::Gap(BADGE_H + 4)); None }
+            },
+        };
+        if let Some(i) = img { v.push(Item::Badge(i)); }
+    }
+    let name = format!("{}:", l.user);
+    let nw = f.measure(&name, Weight::Bold, CHAT_SIZE);
+    v.push(Item::Word(name, Weight::Bold, rgb((l.color >> 16) as u8, (l.color >> 8) as u8, l.color as u8) | 0xff00_0000, nw));
+    for r in &l.runs {
+        match r {
+            Run::Text(t) => {
+                for w in t.split(' ').filter(|w| !w.is_empty()) {
+                    let ww = f.measure(w, Weight::Regular, CHAT_SIZE);
+                    v.push(Item::Word(w.to_string(), Weight::Regular, TEXT, ww));
+                }
+            }
+            Run::Emote { url, alt } => match imgs.get(url, EMOTE_H * 4, EMOTE_H, Fit::Height) {
+                Some(i) => v.push(Item::Img(i)),
+                None if imgs.failed(url, EMOTE_H * 4, EMOTE_H, Fit::Height) => { let ww = f.measure(alt, Weight::Regular, CHAT_SIZE); v.push(Item::Word(alt.clone(), Weight::Regular, TEXT, ww)); }
+                None => v.push(Item::Gap(EMOTE_H)),
+            },
+            // never tofu: a missing Twemoji image is simply not drawn
+            Run::Emoji { url } => match imgs.get(url, EMOJI_H, EMOJI_H, Fit::Height) { Some(i) => v.push(Item::Img(i)), None => { if !imgs.failed(url, EMOJI_H, EMOJI_H, Fit::Height) { v.push(Item::Gap(EMOJI_H)); } } },
+        }
+    }
+    v
+}
+
+fn item_w(i: &Item) -> i32 { match i { Item::Img(m) | Item::Badge(m) => m.w, Item::Gap(w) => *w, Item::Word(_, _, _, w) => *w } }
+
+/// Greedy wrap: rows of (items) within max_w; long words are split by width.
+fn wrap_items(items: Vec<Item>, f: &mut Fonts, max_w: i32) -> Vec<Vec<Item>> {
+    let space = f.measure(" ", Weight::Regular, CHAT_SIZE).max(6);
+    let mut rows: Vec<Vec<Item>> = vec![vec![]];
+    let mut x = 0;
+    for it in items {
+        let w = item_w(&it);
+        let gap = match (&it, rows.last().and_then(|r| r.last())) { (_, None) => 0, (Item::Badge(_), Some(Item::Badge(_))) => 4, (_, Some(Item::Badge(_))) => 6, _ => space };
+        if x + gap + w > max_w && x > 0 {
+            if let Item::Word(t, wt, c, _) = &it {
+                if w > max_w {
+                    // split an over-long word across rows
+                    let mut cur = String::new();
+                    for ch in t.chars() {
+                        cur.push(ch);
+                        if f.measure(&cur, *wt, CHAT_SIZE) > max_w - 4 { let last = cur.pop().unwrap(); let cw = f.measure(&cur, *wt, CHAT_SIZE); rows.push(vec![Item::Word(std::mem::take(&mut cur), *wt, *c, cw)]); cur.push(last); }
+                    }
+                    let cw = f.measure(&cur, *wt, CHAT_SIZE);
+                    rows.push(vec![Item::Word(cur, *wt, *c, cw)]);
+                    x = cw;
+                    continue;
+                }
+            }
+            rows.push(vec![]);
+            x = 0;
+        } else { x += gap; }
+        x += w;
+        rows.last_mut().unwrap().push(it);
+    }
+    rows
+}
+
+fn chat_panel(app: &App, cv: &mut Canvas, f: &mut Fonts) {
+    let osd = app.osd_visible();
+    let top = 48;
+    let bottom = if osd { H - 320 } else { H - 48 };
+    let r = Rect::new(W - CHAT_W - 48, top, CHAT_W, bottom - top);
+    cv.fill_round(r, 16, rgba(0, 0, 0, 165));
+    f.draw(cv, r.x + 24, r.y + 14, "Chat", Weight::SemiBold, 26, TEXT);
+    let hint = if app.chat.lines.is_empty() { app.chat.status.clone() } else { "Right: hide chat".to_string() };
+    f.draw_fit(cv, r.x + 110, r.y + 18, &hint, Weight::Regular, 20, r.w - 134, TEXT3);
+    let inner = Rect::new(r.x + 20, r.y + 60, r.w - 40, r.h - 76);
+    cv.set_clip(Some(inner));
+    let mut y = inner.bottom();
+    for l in app.chat.lines.iter().rev() {
+        let rows = wrap_items(chat_items(&app.imgs, f, l), f, inner.w);
+        let h = rows.len() as i32 * CHAT_LH + 6;
+        y -= h;
+        let mut ry = y;
+        for row in rows {
+            let mut x = inner.x;
+            let mut prev: Option<bool> = None; // was previous a badge
+            for it in row {
+                let is_badge = matches!(it, Item::Badge(_));
+                if let Some(pb) = prev { x += if pb && is_badge { 4 } else if pb { 6 } else { f.measure(" ", Weight::Regular, CHAT_SIZE).max(6) }; }
+                match &it {
+                    Item::Img(m) | Item::Badge(m) => cv.blit(x, ry + (CHAT_LH - m.h) / 2, m, 0),
+                    Item::Gap(_) => {}
+                    Item::Word(t, w, c, _) => { f.draw(cv, x, ry + (CHAT_LH - f.line_h(CHAT_SIZE)) / 2, t, *w, CHAT_SIZE, *c); }
+                }
+                x += item_w(&it);
+                prev = Some(is_badge);
+            }
+            ry += CHAT_LH;
+        }
+        if y < inner.y { break; }
+    }
+    cv.set_clip(None);
 }
 
 fn dialog(cv: &mut Canvas, f: &mut Fonts, focus: usize) {

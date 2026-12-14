@@ -38,6 +38,7 @@ pub async fn dispatch(s: &AppState, method: &str, p: &Value) -> (StatusCode, Val
         "browse" => kick::browse(s, p).await,
         "categories" => kick::categories(s).await,
         "channel" => kick::channel(s, p).await,
+        "channelBatch" => kick::channel_batch(s, p).await,
         "search" => kick::search(s, p).await,
         "chatConnection" => kick::chat_connection(s, p).await,
         "sevenTv" | "emotes" => kick::seven_tv(s, p).await,

@@ -1,8 +1,8 @@
 [package]
 name = "kickplayer"
-version = "0.4.1"
+version = "0.5.0"
 edition = "2021"
-description = "Kick TV native app (milestone N1 app shell + hardened N3 player): kick-ui screens, HLS + MPEG-TS demux, NDL hardware H.264, symphonia AAC"
+description = "Kick TV native app (N2: real data from kick-daemon, chat overlay; N3 player): kick-ui screens, HLS + MPEG-TS demux, NDL hardware H.264, symphonia AAC"
 license = "MIT"
 
 [features]
@@ -15,4 +15,9 @@ tv = []
 ureq = { version = "2.12", default-features = false, features = ["tls"] }
 symphonia = { version = "0.5", default-features = false, features = ["aac"] }
 kick-ui = { path = "../ui" }
+serde_json = "1"
+# chat: Pusher websocket over rustls (ring, same TLS stack ureq already pulls in; no C toolchain needed)
+tungstenite = { version = "0.26", default-features = false, features = ["handshake"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "0.26"
 

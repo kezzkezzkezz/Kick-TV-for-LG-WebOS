@@ -1,4 +1,4 @@
-# Kick TV native app (milestone N1 on the N3 player, v0.4.1)
+# Kick TV native app (milestone N2: real data + chat, on the N3 player, v0.5.0)
 
 The native Rust Kick app for rooted LG webOS 5 TVs. It has no JS, Python or Node. Version 0.4.0 adds the app shell and UI kit (N1) on top of the N3 player, plus player hardening:
 
@@ -28,13 +28,30 @@ The native Rust Kick app for rooted LG webOS 5 TVs. It has no JS, Python or Node
   - All window/app events are logged raw, so the offsets can be checked on the TV.
 - **Sessions (`session.rs`):** each play is a session: sink preload, then the network, then the pacer. Stopping it (Back, suspend, a new channel) joins it and unloads the decoder.
 
+## N2: real data from kick-daemon (v0.5.0)
+
+The fake data is gone: every screen is filled from kick-daemon on `127.0.0.1:8787` (`--daemon` / `tune` to change).
+
+- **Data flow:** `kick-ui` stays pure. `App` queues `net::Req` in `app.out` and takes `net::Res` through `app.apply()`; `player/src/backend.rs` runs the I/O on worker threads (3 for RPC, 2 for images, 1 for `/events`, 1 for chat) and answers on one channel the UI loop drains every frame.
+- **Following:** `getState` gives the followed list (and the signed-in user), then live status per channel: one `channelBatch` call on a daemon that has it, else `/rpc/channel` per slug, 4 at a time (the TV's current daemon). Live first (pinned, then viewers), then offline (pinned, then name), refreshed every 60 s like the web app. Channels Kick no longer has show "Channel not found".
+- **Browse / Categories / Search:** `browse` per category chip (a category opened from Categories that is not a top chip is added as a chip), `categories`, and Kick `search` 450 ms after typing pauses (local matches show meanwhile; stale replies are dropped).
+- **Channel page:** fresh `channel` reply (followers, uptime from `startedAt`, avatar, thumbnail). Follow/Unfollow calls `/rpc/follow` (optimistic, undone with a toast if the daemon refuses).
+- **Live updates:** `/events` SSE. `state` events refetch `getState` (so follows made in the web app show up); reconnects with 1-15 s back-off.
+- **Daemon down:** cached data stays on screen with a banner ("Kick service on the TV isn't answering… retrying"); when `/events` connects again everything is refetched.
+- **Images (`ui/src/images.rs`):** thumbnails, avatars, emotes, Twemoji and badges are fetched off the UI thread (kick.com and 7TV through the daemon's `/img` proxy, which also caches them for the web app; jsdelivr directly), decoded (JPEG with DCT downscale, PNG, WebP; pure Rust) and scaled to the size they are drawn at, then kept in a 24 MB / 400-entry LRU. Failed images retry after 60 s. 720p browse thumbnails are requested at 360p.
+- **Chat in the player overlay (`player/src/chat_ws.rs`, `ui/src/chat.rs`):** same path as the web app: `chatConnection` for the Pusher key and cluster, a rustls websocket subscribed to `chatrooms.<id>.v2` and `chatrooms.<id>`, ping/pong, dedupe by id, 70 lines. Kick `[emote:ID:name]` and 7TV emotes are images; emoji are **Twemoji PNGs** (jdecked/twemoji 15.1.0, same ids as the web app's commit 31f00ee: FE0F dropped unless there is a ZWJ), never tofu. Badges are role + image badges merged and sorted by `sort_order` (kick.com order), custom subscriber badges by months from `/api/v2/channels/<slug>`, and the web app's role icons drawn procedurally. Right/Left/GREEN toggles chat; redraws for chat are capped at 4 per second.
+- **Text:** characters no font covers are left out instead of drawn as boxes.
+- **Daemon:** one new RPC, `channelBatch {slugs: [...]}` -> `{channels: [<same object as /rpc/channel>, ...]}` (max 60, 5 Kick lookups at a time, `{slug, error}` for a failed one). Nothing else changed, so the web app is unaffected; the native app falls back when the method is missing (404).
+
+Screenshots against a real daemon on the box: `kickplayer --shots <dir> [--daemon host:port] [--video-bg frame.jpg] [--scene down]` runs the real App, backend, image cache and chat (no SDL, no video) and writes PNGs.
+
 ## Layout
 
 | Path | What |
 |---|---|
 | `Cargo.toml` | workspace (`player`, `ui`, `ipkpack`), release profile |
-| `ui/` | `kick-ui`: `canvas.rs` (ARGB canvas, rounded rects, gradients, alpha masks), `text.rs` (fontdue glyph cache, fallback, ellipsis, wrap), `theme.rs`, `data.rs` (models + fake data), `focus.rs`, `app.rs` (state, keys, Back/Exit), `render.rs` (all screens), `bin/uishot.rs` (PNG screenshots and `--bench`) |
-| `player/` | the `kickplayer` crate: `hls.rs`, `ts.rs`, `h264.rs` (SPS size), `aac.rs`, `player.rs` (pipeline, pacer, `Sink::ensure`), `session.rs`, `life.rs`, `tv.rs` (SDL texture shell, keys, lifecycle, async NDL sink), `main.rs` (config, metrics, headless) |
+| `ui/` | `kick-ui`: `canvas.rs` (ARGB canvas, rounded rects, gradients, alpha masks, image blits, polygons), `text.rs` (ab_glyph glyph cache, fallback, ellipsis, wrap), `theme.rs`, `data.rs` (models, daemon JSON parsing, fake data for tests), `net.rs` (Req/Res), `images.rs` (decode, scale, LRU), `chat.rs` + `emoji.rs` (chat lines, badges, Twemoji), `shot.rs`, `focus.rs`, `app.rs` (state, keys, Back/Exit), `render.rs` (all screens), `bin/uishot.rs` (PNG screenshots and `--bench`) |
+| `player/` | the `kickplayer` crate: `daemon.rs` (HTTP/1.1 RPC + SSE client), `backend.rs` (workers, image fetch, `/events`, chat control), `chat_ws.rs` (Pusher socket), `shots.rs` (headless screenshots), `hls.rs`, `ts.rs`, `h264.rs` (SPS size), `aac.rs`, `player.rs` (pipeline, pacer, `Sink::ensure`), `session.rs`, `life.rs`, `tv.rs` (SDL texture shell, keys, lifecycle, async NDL sink), `main.rs` (config, metrics, headless) |
 | `player/webos/appinfo.json` | test app id `com.tvcontrol.nativeplayer` (`type: native`) |
 | `ipkpack/` | small Rust IPK packer |
 | `scripts/build.sh` | builds the TV binary and the IPK |
@@ -46,7 +63,8 @@ Not in git: `sysroot/` (the TV's `libSDL2`, `libSDL2_ttf` and `libNDL_directmedi
 
     rustup target add armv7-unknown-linux-gnueabi
     ./scripts/build.sh                                   # -> pkg/com.tvcontrol.nativeplayer_<ver>_arm.ipk
-    cargo test --workspace --no-default-features         # 31 tests: canvas, text, focus, app, h264, life, pacer reload, demux, aac, hls
+    cargo test --workspace --no-default-features         # 57 tests: canvas, text, focus, app + data flow, data parsing, images, chat, emoji, daemon client, h264, life, pacer, demux, aac, hls
+    (cd ../daemon && cargo test)                         # 43 daemon tests, incl. channelBatch
     KICK_FONTS=/path/to/lg-fonts cargo run --release -p kick-ui --features shot --bin uishot -- shots/ --video-bg frame.jpg
     KICK_FONTS=/path/to/lg-fonts cargo run --release -p kick-ui --features shot --bin uishot -- --bench 20
 
@@ -138,5 +156,6 @@ The A/V offset is estimated inside the pipeline from NDL's audio buffer level an
 
 ## Next
 
-- **N2:** real data from the daemon (`browse`, `channel`, `getState`, following) in place of `data::fake()`, thumbnails (JPEG decode and cache), and launch-to-play from the home bar.
-- Dirty-rect texture updates if the TV bench needs them, adaptive variant switching on stalls, and chat overlay later.
+- **On the TV:** install 0.5.0 (it is not installed yet) and check, in short bursts once the screen is free: first paint and image load times under the TV's load, `key->present` with real thumbnails, RSS with the 24 MB image cache, chat over video, and that the daemon's `/img` cache does not disturb the web app.
+- Deploy the daemon with `channelBatch` in a later session (optional: the app works with the current daemon).
+- Launch-to-play from the home bar, dirty-rect texture updates if needed, adaptive variant switching on stalls, sending chat.

@@ -161,6 +161,33 @@ async fn kick_read_methods_match_service_js_shapes() {
 }
 
 #[tokio::test]
+async fn channel_batch_matches_channel_per_slug() {
+    let (_s, app, _) = setup("p2batch", None).await;
+    let (_, _, one) = send(&app, "POST", "/rpc/channel", &[J], r#"{"slug":"xqc"}"#, LOOP).await;
+    let (st, _, b) = send(&app, "POST", "/rpc/channelBatch", &[J], r#"{"slugs":["xqc","nobody","XQC","amouranth"]}"#, LOOP).await;
+    assert_eq!(st, 200);
+    let r = v(&b);
+    assert_eq!(r["ok"], true);
+    let ch = r["channels"].as_array().unwrap();
+    assert_eq!(ch.len(), 3, "case-insensitive duplicates dropped");
+    assert_eq!(ch[0], v(&one)["channel"], "same object as /rpc/channel");
+    assert_eq!(ch[1], json!({"slug": "nobody", "name": "nobody", "live": false, "missing": true}));
+    assert_eq!(ch[2]["slug"], "amouranth");
+    for bad in [r#"{"slugs":[]}"#, r#"{"slugs":"xqc"}"#, r#"{}"#] {
+        let (_, _, b) = send(&app, "POST", "/rpc/channelBatch", &[J], bad, LOOP).await;
+        assert_eq!(v(&b)["error"], "bad slugs", "{bad}");
+    }
+    let (_, _, b) = send(&app, "POST", "/rpc/channelBatch", &[J], r#"{"slugs":["ok","../etc"]}"#, LOOP).await;
+    assert_eq!(v(&b)["error"], "bad slug");
+    let many: Vec<String> = (0..61).map(|i| format!("c{i}")).collect();
+    let (_, _, b) = send(&app, "POST", "/rpc/channelBatch", &[J], &json!({"slugs": many}).to_string(), LOOP).await;
+    assert_eq!(v(&b)["error"], "bad slugs");
+    // older clients are unaffected: unknown methods still 404 and /rpc/channel is unchanged
+    let (st, _, _) = send(&app, "POST", "/rpc/channelBatchX", &[J], "{}", LOOP).await;
+    assert_eq!(st, 404);
+}
+
+#[tokio::test]
 async fn session_sync_returns_count_and_prunes_unfollowed() {
     let (s, app, _) = setup("p2sync", Some(r#"{"channels":[{"slug":"gone","name":"gone","pinned":false,"src":"kick","added":1},{"slug":"mine","name":"mine","pinned":true,"src":"manual","added":1}]}"#)).await;
     let (c, _, b) = send(&app, "POST", "/api/session", &[J, ("origin", EXT)], r#"{"token":"Bearer SECRETabc%7C123"}"#, LAN).await;

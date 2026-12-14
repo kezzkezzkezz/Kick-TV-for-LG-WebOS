@@ -331,6 +331,36 @@ pub async fn channel(s: &AppState, p: &Value) -> Result<Value, String> {
     }
 }
 
+/// Live status for many channels in one call (the native TV app's Following screen): the same object
+/// /rpc/channel returns for each slug, in request order, at most 5 Kick lookups at a time. A slug whose
+/// lookup fails gets {slug, error} so one bad channel does not fail the batch. New in N2; nothing else
+/// changes, so the web app (which calls /rpc/channel per slug) is unaffected.
+pub async fn channel_batch(s: &AppState, p: &Value) -> Result<Value, String> {
+    use futures_util::stream::{self, StreamExt};
+    let Some(list) = p.get("slugs").and_then(Value::as_array) else { return Err("bad slugs".into()) };
+    if list.is_empty() || list.len() > 60 {
+        return Err("bad slugs".into());
+    }
+    let mut slugs: Vec<String> = vec![];
+    for v in list {
+        let Some(slug) = v.as_str().filter(|x| slug_re(x)) else { return Err("bad slug".into()) };
+        if !slugs.iter().any(|x| x.eq_ignore_ascii_case(slug)) {
+            slugs.push(slug.to_string());
+        }
+    }
+    let out: Vec<Value> = stream::iter(slugs)
+        .map(|slug| async move {
+            match channel(s, &json!({ "slug": slug })).await {
+                Ok(v) => v.get("channel").cloned().unwrap_or(Value::Null),
+                Err(e) => json!({"slug": slug, "error": e}),
+            }
+        })
+        .buffered(5)
+        .collect()
+        .await;
+    Ok(json!({ "channels": out }))
+}
+
 pub async fn search(s: &AppState, p: &Value) -> Result<Value, String> {
     let q = if truthy(p.get("q")) { util::js_string(p.get("q")) } else { String::new() };
     let q = q.trim();

@@ -1,8 +1,12 @@
 //! kickplayer: Kick TV native app for rooted LG webOS 5 (milestone N1 app shell on the N3 player).
-//! UI: software-rendered kick-ui screens (Following, Browse, Categories, Search, Channel) on fake data.
+//! UI: software-rendered kick-ui screens (Following, Browse, Categories, Search, Channel) with real data from
+//! kick-daemon (backend.rs: /rpc + /events), cached images, and Kick chat in the player overlay (chat_ws.rs).
 //! Playback: HLS over rustls, MPEG-TS demux, H.264 to the hardware decoder through libNDL_directmedia,
 //! AAC decoded in software (symphonia) and fed to NDL as 16-bit PCM.
 mod aac;
+mod backend;
+mod chat_ws;
+mod daemon;
 mod h264;
 mod hls;
 #[cfg_attr(not(feature = "tv"), allow(dead_code))]
@@ -11,6 +15,7 @@ mod keyscript;
 mod life;
 mod player;
 mod session;
+mod shots;
 mod ts;
 #[cfg(feature = "tv")]
 mod tv;
@@ -192,6 +197,15 @@ fn main() {
         // busybox date has no %N; test scripts use this to timestamp the launch request
         println!("{t0_ms}");
         return;
+    }
+    {
+        let a: Vec<String> = std::env::args().collect();
+        if let Some(i) = a.iter().position(|s| s == "--shots") {
+            let dir = a.get(i + 1).cloned().unwrap_or_else(|| "shots".into());
+            let opt = |k: &str| a.iter().position(|s| s == k).and_then(|j| a.get(j + 1)).cloned();
+            let daemon = opt("--daemon").unwrap_or_else(|| "127.0.0.1:8787".into());
+            std::process::exit(shots::run(&dir, &daemon, opt("--video-bg").as_deref(), opt("--scene").as_deref().unwrap_or("all")));
+        }
     }
     let tune = Tune::load();
     let paths = tune.log_path.clone().map(|p| vec![p]).unwrap_or_else(|| vec!["/tmp/kickplayer.log".into(), "/media/developer/temp/kickplayer.log".into()]);

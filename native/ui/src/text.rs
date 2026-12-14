@@ -1,7 +1,7 @@
 //! Text: LG system fonts rasterised with ab_glyph (outlines are read per glyph on demand, so loading a 2.8 MB face is instant; fontdue parsed every glyph up front, 5 s per face on the TV), glyphs cached per (face, char, size).
 //! Fallback: DroidSansFallback for CJK and other scripts the Latin face lacks (loaded on first miss).
 //! Characters no face has (most emoji) are drawn as a thin box, like the TV's own SDL_ttf.
-use crate::canvas::{Argb, Canvas, Rect};
+use crate::canvas::{Argb, Canvas};
 use ab_glyph::{point, Font as _, FontVec, GlyphId, PxScale, ScaleFont};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -100,7 +100,7 @@ impl Fonts {
         if skip_char(ch) { return 0.0; }
         match self.face_for(w, ch) {
             Some(f) => self.glyph(f, ch, size).0.advance_width,
-            None => size as f32 * 0.6,
+            None => 0.0,
         }
     }
 
@@ -125,16 +125,8 @@ impl Fonts {
                     }
                     pen += m.advance_width;
                 }
-                None => {
-                    let bw = (size as f32 * 0.5) as i32;
-                    let bh = (size as f32 * 0.7) as i32;
-                    let r = Rect::new(pen as i32 + 2, base - bh, bw, bh);
-                    cv.fill_rect(Rect::new(r.x, r.y, r.w, 2), c);
-                    cv.fill_rect(Rect::new(r.x, r.bottom() - 2, r.w, 2), c);
-                    cv.fill_rect(Rect::new(r.x, r.y, 2, r.h), c);
-                    cv.fill_rect(Rect::new(r.right() - 2, r.y, 2, r.h), c);
-                    pen += size as f32 * 0.6;
-                }
+                // no font has it: leave it out rather than draw a tofu box
+                None => {}
             }
         }
         (pen - x as f32).ceil() as i32

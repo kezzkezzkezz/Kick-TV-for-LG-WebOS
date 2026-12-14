@@ -152,6 +152,78 @@ impl Canvas {
         } }
     }
 
+
+    /// Draw an image at (x, y), clipped, source-over; rad > 0 rounds the corners (rad >= w/2 gives a circle).
+    pub fn blit(&mut self, x: i32, y: i32, img: &crate::images::Img, rad: i32) {
+        let r = Rect::new(x, y, img.w, img.h);
+        let rad = rad.min(img.w / 2).min(img.h / 2);
+        let x0 = x.max(self.clip.x); let y0 = y.max(self.clip.y);
+        let x1 = r.right().min(self.clip.right()); let y1 = r.bottom().min(self.clip.bottom());
+        let radf = rad as f32;
+        for yy in y0..y1.max(y0) {
+            let corner_row = rad > 0 && (yy < y + rad || yy >= r.bottom() - rad);
+            let srow = ((yy - y) * img.w) as usize;
+            let drow = (yy * self.w) as usize;
+            for xx in x0..x1.max(x0) {
+                let s = img.px[srow + (xx - x) as usize];
+                let mut a = s >> 24;
+                if a == 0 { continue; }
+                if corner_row && (xx < x + rad || xx >= r.right() - rad) {
+                    let cov = Self::rr_cov(&r, radf, xx, yy);
+                    a = (a as f32 * cov) as u32;
+                    if a == 0 { continue; }
+                }
+                let i = drow + xx as usize;
+                if a >= 255 { self.px[i] = s; continue; }
+                let d = self.px[i];
+                let c = (s & 0x00ff_ffff) | (a << 24);
+                self.px[i] = if d >> 24 == 255 { blend_opaque(c, d, a, 255 - a) } else { blend_px(c, d, a) };
+            }
+        }
+    }
+
+    /// Filled polygon (even-odd), 4x4 supersampled. For small cached icons, not per-frame drawing.
+    pub fn fill_poly(&mut self, pts: &[(f32, f32)], c: Argb) {
+        if pts.len() < 3 { return; }
+        let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+        for (x, y) in pts { x0 = x0.min(*x); y0 = y0.min(*y); x1 = x1.max(*x); y1 = y1.max(*y); }
+        let inside = |px: f32, py: f32| {
+            let mut ins = false;
+            let mut j = pts.len() - 1;
+            for i in 0..pts.len() {
+                let (xi, yi) = pts[i]; let (xj, yj) = pts[j];
+                if (yi > py) != (yj > py) && px < (xj - xi) * (py - yi) / (yj - yi) + xi { ins = !ins; }
+                j = i;
+            }
+            ins
+        };
+        for y in (y0.floor() as i32)..(y1.ceil() as i32) {
+            for x in (x0.floor() as i32)..(x1.ceil() as i32) {
+                let mut n = 0;
+                for sy in 0..4 { for sx in 0..4 { if inside(x as f32 + (sx as f32 + 0.5) / 4.0, y as f32 + (sy as f32 + 0.5) / 4.0) { n += 1; } } }
+                if n > 0 { self.blend(x, y, c, n * 255 / 16); }
+            }
+        }
+    }
+
+    /// Thick polyline as quads plus round-ish joints.
+    pub fn stroke_poly(&mut self, pts: &[(f32, f32)], width: f32, c: Argb) {
+        let h = width / 2.0;
+        for w in pts.windows(2) {
+            let ((ax, ay), (bx, by)) = (w[0], w[1]);
+            let (dx, dy) = (bx - ax, by - ay);
+            let len = (dx * dx + dy * dy).sqrt().max(0.001);
+            let (nx, ny) = (-dy / len * h, dx / len * h);
+            self.fill_poly(&[(ax + nx, ay + ny), (bx + nx, by + ny), (bx - nx, by - ny), (ax - nx, ay - ny)], c);
+        }
+        for (i, (x, y)) in pts.iter().enumerate() {
+            if i > 0 && i + 1 < pts.len() {
+                let o: Vec<(f32, f32)> = (0..8).map(|k| { let a = k as f32 * std::f32::consts::PI / 4.0; (x + a.cos() * h, y + a.sin() * h) }).collect();
+                self.fill_poly(&o, c);
+            }
+        }
+    }
+
     /// RGBA bytes (for PNG).
     pub fn rgba_bytes(&self) -> Vec<u8> {
         let mut v = Vec::with_capacity(self.px.len() * 4);

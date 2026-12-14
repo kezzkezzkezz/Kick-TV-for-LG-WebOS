@@ -1,6 +1,10 @@
-//! App state machine: navigation, focus and Back/Exit handling. Pure logic (no I/O), so it is unit-tested
-//! with key sequences; render.rs draws whatever state this holds.
-use crate::data::{Data, Stream};
+//! App state machine: navigation, focus and Back/Exit handling, plus the data flow with kick-daemon.
+//! Pure logic (no I/O): it queues requests in `out` and takes replies through `apply`, so it is unit-tested
+//! with key sequences and canned replies; render.rs draws whatever state this holds.
+use crate::chat::ChatView;
+use crate::data::{parse_categories, parse_followed, parse_streams, parse_user, Category, Data, NetState, Stream};
+use crate::images::Images;
+use crate::net::{ChatEvent, Req, Res};
 use crate::focus::{grid, rows_move, Dir};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,19 +75,162 @@ pub struct App {
     pub player: PlayerView,
     pub toast: Option<(String, u64)>,
     pub now_ms: u64,
+    /// Requests for the I/O shell (drained each loop).
+    pub out: Vec<Req>,
+    pub imgs: Images,
+    pub chat: ChatView,
+    /// Category opened from Categories that is not one of the top chips.
+    pub br_extra: Option<Category>,
+    search_due: Option<u64>,
+    last_refresh_ms: u64,
+    chat_started: Option<String>,
 }
+
+/// Following live status refresh, like the web app.
+pub const REFRESH_MS: u64 = 60_000;
+/// Search waits for typing to pause.
+pub const SEARCH_DEBOUNCE_MS: u64 = 450;
 
 impl App {
     pub fn new(data: Data) -> App {
         App { data, nav: Nav::Following, side: false, side_idx: 0, fol_idx: 0, br_chip: 0, br_in_chips: false, br_idx: 0, cat_idx: 0,
             query: String::new(), kb_idx: 0, in_results: false, res_idx: 0, layers: vec![], ch_btn: 0, dialog: None,
-            player: PlayerView::default(), toast: None, now_ms: 0 }
+            player: PlayerView::default(), toast: None, now_ms: 0, out: vec![], imgs: Images::default(),
+            chat: ChatView { visible: true, ..Default::default() }, br_extra: None, search_due: None, last_refresh_ms: 0, chat_started: None }
     }
 
-    /// Following: live channels first, then offline, each section starting a new row.
+    /// Real data: an empty app that asks the daemon for everything.
+    pub fn live() -> App {
+        let mut a = App::new(Data::default());
+        a.out.extend([Req::State, Req::Categories, Req::Browse(String::new())]);
+        a.data.browse_loading = true;
+        a
+    }
+
+    pub fn take_out(&mut self) -> Vec<Req> { std::mem::take(&mut self.out) }
+
+    /// A reply from the shell. Returns true if the screen should redraw.
+    pub fn apply(&mut self, r: Res) -> bool {
+        match r {
+            Res::Online => {
+                let was = self.data.net.clone();
+                self.data.net = NetState::Online;
+                if matches!(was, NetState::Down(_)) {
+                    // back after an outage: refresh everything
+                    self.out.extend([Req::State, Req::Categories]);
+                    let cat = self.data.browse_cat.clone();
+                    self.out.push(Req::Browse(cat));
+                    if let Some(s) = self.playing().map(String::from) { self.restart_chat(&s); }
+                }
+                was != NetState::Online
+            }
+            Res::Down(e) => {
+                let changed = !matches!(self.data.net, NetState::Down(_));
+                self.data.net = NetState::Down(e);
+                changed
+            }
+            Res::Changed => { self.out.push(Req::State); false }
+            Res::State(Ok(v)) => {
+                self.data.set_followed(parse_followed(&v));
+                self.data.signed_in = parse_user(&v);
+                let want: Vec<String> = self.data.following.iter().filter(|s| !s.loaded).map(|s| s.slug.clone()).collect();
+                if !want.is_empty() { self.out.push(Req::Channels(want)); }
+                if self.last_refresh_ms == 0 { self.last_refresh_ms = self.now_ms.max(1); }
+                true
+            }
+            Res::State(Err(_)) => false,
+            Res::Channel(slug, res) => {
+                match res.ok().and_then(|v| Stream::from_json(&v)) {
+                    Some(s) => self.data.apply_channel(s),
+                    None => { if let Some(f) = self.data.following.iter_mut().find(|f| f.slug == slug) { f.loaded = true; } }
+                }
+                if self.playing() == Some(slug.as_str()) && self.chat_started.as_deref() != Some(slug.as_str()) { self.restart_chat(&slug); }
+                true
+            }
+            Res::Browse(cat, res) => {
+                if cat != self.data.browse_cat { return false; }
+                self.data.browse_loading = false;
+                match res {
+                    Ok(v) => { self.data.browse = parse_streams(&v, "streams"); self.data.browse_err = None; self.data.browse_for = cat; }
+                    Err(e) => self.data.browse_err = Some(e),
+                }
+                true
+            }
+            Res::Categories(Ok(v)) => { let c = parse_categories(&v); if !c.is_empty() { self.data.categories = c; } true }
+            Res::Categories(Err(_)) => false,
+            Res::Search(q, res) => {
+                if q != self.query.trim() { return false; }
+                self.data.search_loading = false;
+                self.data.search = res.map(|v| parse_streams(&v, "channels")).unwrap_or_default();
+                self.data.search_q = q;
+                true
+            }
+            Res::Follow { slug, follow, result } => {
+                match result {
+                    Ok(_) => { self.out.push(Req::State); }
+                    Err(e) => {
+                        // undo the optimistic change
+                        if follow { self.data.following.retain(|s| s.slug != slug); }
+                        else if let Some(s) = self.data.find(&slug).cloned() { self.data.following.push(s); }
+                        let msg = if e.contains("sign") || e.contains("401") || e.contains("session") { "Sign in on the Kick app to follow".to_string() } else { format!("Couldn't {} {slug}", if follow { "follow" } else { "unfollow" }) };
+                        self.toast(&msg);
+                    }
+                }
+                true
+            }
+            Res::Image(k, img) => { self.imgs.insert(&k, img); true }
+            Res::Chat(slug, ev) => {
+                if slug != self.chat.slug { return false; }
+                match ev {
+                    ChatEvent::Status(s) => { self.chat.status = s; self.chat.dirty = true; }
+                    ChatEvent::Ctx(c) => { self.chat.ctx = c; }
+                    ChatEvent::Line(l) => { self.chat.push(l); }
+                }
+                false // chat redraws are throttled by the shell (chat.dirty)
+            }
+        }
+    }
+
+    fn restart_chat(&mut self, slug: &str) {
+        let Some(d) = self.data.details.get(slug) else { self.out.push(Req::Channel(slug.to_string())); return };
+        if d.chatroom_id == 0 { self.chat.status = "Chat unavailable".into(); return; }
+        self.out.push(Req::ChatStart { slug: slug.to_string(), channel_id: d.channel_id, user_id: d.user_id, chatroom_id: d.chatroom_id });
+        self.chat_started = Some(slug.to_string());
+    }
+
+    /// Category slug the current chip shows ("" = all).
+    pub fn chip_cat(&self) -> String {
+        if self.br_chip == 0 { return String::new(); }
+        self.chip_categories().get(self.br_chip - 1).map(|c| c.slug.clone()).unwrap_or_default()
+    }
+    fn chip_categories(&self) -> Vec<Category> {
+        let mut v: Vec<Category> = self.data.categories.iter().take(7).cloned().collect();
+        if let Some(e) = &self.br_extra { if !v.iter().any(|c| c.slug == e.slug) { v.push(e.clone()); } }
+        v
+    }
+    /// Ask for the Browse list of the current chip if it isn't the one loaded.
+    fn sync_browse(&mut self) {
+        let cat = self.chip_cat();
+        if cat != self.data.browse_cat {
+            self.data.browse_cat = cat.clone();
+            self.data.browse_loading = true;
+            self.data.browse_err = None;
+            self.out.push(Req::Browse(cat));
+        }
+    }
+    fn query_changed(&mut self) {
+        self.res_idx = 0;
+        let q = self.query.trim().to_string();
+        if q.is_empty() { self.search_due = None; self.data.search.clear(); self.data.search_q.clear(); self.data.search_loading = false; }
+        else { self.search_due = Some(self.now_ms + SEARCH_DEBOUNCE_MS); self.data.search_loading = true; }
+    }
+
+    /// Following: live channels first (pinned, then most viewers), then offline (pinned, then name), each section starting a new row.
     pub fn following_layout(&self) -> (Vec<&Stream>, Vec<usize>, Vec<usize>, usize) {
-        let live: Vec<&Stream> = self.data.following.iter().filter(|s| s.live).collect();
-        let off: Vec<&Stream> = self.data.following.iter().filter(|s| !s.live).collect();
+        let mut live: Vec<&Stream> = self.data.following.iter().filter(|s| s.live).collect();
+        let mut off: Vec<&Stream> = self.data.following.iter().filter(|s| !s.live).collect();
+        live.sort_by(|a, b| b.pinned.cmp(&a.pinned).then(b.viewers.cmp(&a.viewers)));
+        off.sort_by(|a, b| b.pinned.cmp(&a.pinned).then(a.name.to_lowercase().cmp(&b.name.to_lowercase())));
         let live_rows = (live.len() + CARD_COLS - 1) / CARD_COLS;
         let mut items = vec![]; let mut rows = vec![]; let mut cols = vec![];
         for (i, s) in live.iter().enumerate() { items.push(*s); rows.push(i / CARD_COLS); cols.push(i % CARD_COLS); }
@@ -93,22 +240,37 @@ impl App {
 
     pub fn chips(&self) -> Vec<String> {
         let mut v = vec!["All".to_string()];
-        v.extend(self.data.categories.iter().take(7).map(|c| c.name.clone()));
+        v.extend(self.chip_categories().into_iter().map(|c| c.name));
         v
     }
+    /// The loaded list when it is for this chip; otherwise the matching part of what is loaded (shown while the category loads).
     pub fn browse_items(&self) -> Vec<&Stream> {
         let chips = self.chips();
+        let exact = self.data.browse_for == self.chip_cat();
+        let name = chips.get(self.br_chip).cloned().unwrap_or_default();
         let mut seen = std::collections::HashSet::new();
-        self.data.browse.iter().filter(|s| self.br_chip == 0 || s.category == chips[self.br_chip]).filter(|s| seen.insert(s.slug.clone())).collect()
+        self.data.browse.iter().filter(|s| exact || self.br_chip == 0 || s.category == name).filter(|s| seen.insert(s.slug.clone())).collect()
     }
-    pub fn results(&self) -> Vec<Stream> { self.data.search(&self.query) }
+    /// Kick search results for the query, or local matches until they arrive.
+    pub fn results(&self) -> Vec<Stream> {
+        let q = self.query.trim();
+        if !q.is_empty() && self.data.search_q == q { self.data.search.clone() } else { self.data.local_search(q) }
+    }
 
     pub fn top(&self) -> Option<&Layer> { self.layers.last() }
     pub fn playing(&self) -> Option<&str> { match self.top() { Some(Layer::Player(s)) => Some(s), _ => None } }
 
     pub fn set_time(&mut self, ms: u64) -> bool {
         self.now_ms = ms;
+        *self.imgs.now_ms.borrow_mut() = ms;
         let mut redraw = false;
+        if let Some(due) = self.search_due { if ms >= due { self.search_due = None; self.out.push(Req::Search(self.query.trim().to_string())); } }
+        if self.data.have_state && self.data.net == NetState::Online && self.last_refresh_ms > 0 && ms >= self.last_refresh_ms + REFRESH_MS {
+            self.last_refresh_ms = ms;
+            let all: Vec<String> = self.data.following.iter().map(|s| s.slug.clone()).collect();
+            if !all.is_empty() { self.out.push(Req::Channels(all)); }
+            if let Some(Layer::Channel(s)) | Some(Layer::Player(s)) = self.top().cloned() { self.out.push(Req::Channel(s)); }
+        }
         if let Some((_, until)) = &self.toast { if ms >= *until { self.toast = None; redraw = true; } }
         redraw
     }
@@ -116,12 +278,15 @@ impl App {
     fn poke_osd(&mut self) { self.player.osd_until_ms = self.now_ms + 5000; }
     fn toast(&mut self, s: &str) { self.toast = Some((s.to_string(), self.now_ms + 2500)); }
 
-    pub fn open_channel(&mut self, slug: &str) { self.layers.push(Layer::Channel(slug.to_string())); self.ch_btn = 0; }
+    pub fn open_channel(&mut self, slug: &str) { self.layers.push(Layer::Channel(slug.to_string())); self.ch_btn = 0; self.out.push(Req::Channel(slug.to_string())); }
     /// Deep link / Watch: push the player layer.
     pub fn open_player(&mut self, slug: &str) -> Action {
         self.layers.push(Layer::Player(slug.to_string()));
         self.player = PlayerView { loading: true, status: "Loading…".into(), ..Default::default() };
         self.poke_osd();
+        self.chat.reset(slug);
+        self.chat_started = None;
+        self.restart_chat(slug);
         Action::Play(slug.to_string())
     }
 
@@ -145,8 +310,13 @@ impl App {
 
     fn handle_player(&mut self, k: Key) -> Action {
         match k {
-            Key::Back => { self.layers.pop(); self.player = PlayerView::default(); Action::Stop }
+            Key::Back => {
+                self.layers.pop(); self.player = PlayerView::default();
+                if self.chat_started.take().is_some() { self.out.push(Req::ChatStop); }
+                Action::Stop
+            }
             Key::Ok => { self.player.show_stats = !self.player.show_stats; self.poke_osd(); Action::Redraw }
+            Key::Right | Key::Green | Key::Left => { self.chat.visible = !self.chat.visible; Action::Redraw }
             _ => { self.poke_osd(); Action::Redraw }
         }
     }
@@ -161,14 +331,18 @@ impl App {
             Key::Ok => {
                 let watch = live && self.ch_btn == 0;
                 if watch { return self.open_player(slug); }
-                let following = self.data.following.iter().any(|s| s.slug == slug);
+                let following = self.data.is_following(slug);
+                let name = self.data.find(slug).map(|s| s.name.clone()).unwrap_or_else(|| slug.to_string());
+                // optimistic; undone if the daemon refuses (Res::Follow error)
                 if following {
                     self.data.following.retain(|s| s.slug != slug);
                     self.toast("Unfollowed");
-                } else if let Some(s) = self.data.find(slug).cloned() {
+                } else {
+                    let s = self.data.find(slug).cloned().unwrap_or(Stream { slug: slug.to_string(), name: name.clone(), ..Default::default() });
                     self.data.following.push(s);
                     self.toast("Following");
                 }
+                self.out.push(Req::Follow { slug: slug.to_string(), name, follow: !following });
                 Action::Redraw
             }
             _ => Action::None,
@@ -209,8 +383,8 @@ impl App {
                 let nchips = self.chips().len();
                 if self.br_in_chips {
                     match k {
-                        Key::Left => { if self.br_chip > 0 { self.br_chip -= 1; self.br_idx = 0; } else { self.side = true; } Action::Redraw }
-                        Key::Right => { if self.br_chip + 1 < nchips { self.br_chip += 1; self.br_idx = 0; Action::Redraw } else { Action::None } }
+                        Key::Left => { if self.br_chip > 0 { self.br_chip -= 1; self.br_idx = 0; self.sync_browse(); } else { self.side = true; } Action::Redraw }
+                        Key::Right => { if self.br_chip + 1 < nchips { self.br_chip += 1; self.br_idx = 0; self.sync_browse(); Action::Redraw } else { Action::None } }
                         Key::Down | Key::Ok => { if !self.browse_items().is_empty() { self.br_in_chips = false; Action::Redraw } else { Action::None } }
                         _ => Action::None,
                     }
@@ -232,10 +406,12 @@ impl App {
                 let n = self.data.categories.len();
                 if k == Key::Ok && n > 0 {
                     // open Browse filtered to this category when it has a chip, else All
-                    let name = self.data.categories[self.cat_idx].name.clone();
-                    self.br_chip = self.chips().iter().position(|c| *c == name).unwrap_or(0);
+                    let cat = self.data.categories[self.cat_idx].clone();
+                    if !self.data.categories.iter().take(7).any(|c| c.slug == cat.slug) { self.br_extra = Some(cat.clone()); }
+                    self.br_chip = self.chips().iter().position(|c| *c == cat.name).unwrap_or(0);
                     self.br_idx = 0; self.br_in_chips = false;
                     self.nav = Nav::Browse; self.side_idx = 1;
+                    self.sync_browse();
                     if self.browse_items().is_empty() { self.br_in_chips = true; }
                     return Action::Redraw;
                 }
@@ -251,7 +427,7 @@ impl App {
     }
 
     fn handle_search(&mut self, k: Key) -> Action {
-        if let Key::Char(c) = k { self.query.push(c); self.res_idx = 0; return Action::Redraw; }
+        if let Key::Char(c) = k { self.query.push(c); self.query_changed(); return Action::Redraw; }
         let res = self.results();
         if self.in_results {
             return match k {
@@ -270,10 +446,10 @@ impl App {
                     "clear" => self.query.clear(),
                     c => self.query.push_str(c),
                 }
-                self.res_idx = 0;
+                self.query_changed();
                 Action::Redraw
             }
-            Key::Red => { self.query.pop(); Action::Redraw }
+            Key::Red => { self.query.pop(); self.query_changed(); Action::Redraw }
             _ => {
                 let Some(d) = Self::dir(k) else { return Action::None };
                 match grid(self.kb_idx, KB_COLS, KB_KEYS.len(), d) {
@@ -385,5 +561,111 @@ mod tests {
         assert!(a.data.following.iter().any(|s| s.slug == "bigtalk"));
         a.handle(Key::Ok);
         assert!(!a.data.following.iter().any(|s| s.slug == "bigtalk"));
+        let reqs = a.take_out();
+        assert!(reqs.contains(&Req::Follow { slug: "bigtalk".into(), name: "BigTalk".into(), follow: true }));
+        assert!(reqs.contains(&Req::Follow { slug: "bigtalk".into(), name: "BigTalk".into(), follow: false }));
+    }
+
+    use serde_json::json;
+
+    #[test]
+    fn live_app_loads_following_then_channels_and_refreshes() {
+        let mut a = App::live();
+        assert_eq!(a.take_out(), vec![Req::State, Req::Categories, Req::Browse(String::new())]);
+        a.set_time(1_000);
+        a.apply(Res::Online);
+        a.apply(Res::State(Ok(json!({"state":{"signedIn":true,"user":{"username":"kezz"},"channels":[{"slug":"tttone","name":"tttone"},{"slug":"rayj","name":"RayJ"}]}}))));
+        assert_eq!(a.data.signed_in.as_deref(), Some("kezz"));
+        assert_eq!(a.take_out(), vec![Req::Channels(vec!["tttone".into(), "rayj".into()])]);
+        a.apply(Res::Channel("rayj".into(), Ok(json!({"slug":"rayj","name":"RayJ","live":true,"viewers":1293,"channelId":7,"chatroomId":9,"userId":8}))));
+        a.apply(Res::Channel("tttone".into(), Err("kick 500".into())));
+        let (items, _, _, nlive) = a.following_layout();
+        assert_eq!((nlive, items[0].slug.as_str()), (1, "rayj"));
+        assert!(items[1].loaded, "failed lookups stop showing as loading");
+        a.set_time(1_000 + REFRESH_MS + 1);
+        assert_eq!(a.take_out(), vec![Req::Channels(vec!["tttone".into(), "rayj".into()])]);
+        a.apply(Res::Changed);
+        assert_eq!(a.take_out(), vec![Req::State]);
+    }
+
+    #[test]
+    fn daemon_down_keeps_data_and_refreshes_on_return() {
+        let mut a = App::live();
+        a.take_out();
+        a.apply(Res::Online);
+        a.apply(Res::Categories(Ok(json!({"categories":[{"name":"IRL","slug":"irl","viewers":5}]}))));
+        assert!(a.apply(Res::Down("connection refused".into())));
+        assert!(matches!(a.data.net, NetState::Down(_)));
+        assert_eq!(a.data.categories.len(), 1, "cached data stays on screen");
+        assert!(a.apply(Res::Online));
+        let out = a.take_out();
+        assert!(out.contains(&Req::State) && out.contains(&Req::Categories) && out.contains(&Req::Browse(String::new())));
+    }
+
+    #[test]
+    fn browse_chip_and_category_request_their_list() {
+        let mut a = App::live();
+        a.take_out();
+        let cats: Vec<_> = (0..9).map(|i| json!({"name": format!("C{i}"), "slug": format!("c{i}"), "viewers": 10 - i})).collect();
+        a.apply(Res::Categories(Ok(json!({"categories": cats}))));
+        a.apply(Res::Browse(String::new(), Ok(json!({"streams":[{"slug":"x","live":true,"category":"C1"}]}))));
+        press(&mut a, &[Key::Back, Key::Down, Key::Right, Key::Up, Key::Right]);
+        assert_eq!(a.take_out(), vec![Req::Browse("c0".into())]);
+        a.apply(Res::Browse("all-stale".into(), Ok(json!({"streams":[]}))));
+        assert!(a.data.browse_loading, "reply for another category ignored");
+        // a category outside the top 7 becomes an extra chip
+        press(&mut a, &[Key::Back, Key::Down, Key::Right]);
+        assert_eq!(a.nav, Nav::Categories);
+        a.cat_idx = 8;
+        a.handle(Key::Ok);
+        assert_eq!(a.chips().last().map(String::as_str), Some("C8"));
+        assert_eq!(a.take_out(), vec![Req::Browse("c8".into())]);
+    }
+
+    #[test]
+    fn search_is_debounced_and_ignores_stale_replies() {
+        let mut a = App::live();
+        a.take_out();
+        a.set_time(10_000);
+        press(&mut a, &[Key::Back, Key::Down, Key::Down, Key::Down, Key::Right, Key::Char('r'), Key::Char('a')]);
+        a.set_time(10_100);
+        assert!(a.take_out().is_empty());
+        a.set_time(10_000 + SEARCH_DEBOUNCE_MS + 1);
+        assert_eq!(a.take_out(), vec![Req::Search("ra".into())]);
+        a.apply(Res::Search("r".into(), Ok(json!({"channels":[{"slug":"old"}]}))));
+        assert!(a.results().is_empty());
+        a.apply(Res::Search("ra".into(), Ok(json!({"channels":[{"slug":"rayj","name":"RayJ","live":true}]}))));
+        assert_eq!(a.results()[0].slug, "rayj");
+    }
+
+    #[test]
+    fn watch_starts_chat_when_ids_arrive_and_stops_on_back() {
+        let mut a = App::live();
+        a.take_out();
+        a.open_channel("rayj");
+        assert_eq!(a.take_out(), vec![Req::Channel("rayj".into())]);
+        a.apply(Res::Channel("rayj".into(), Ok(json!({"slug":"rayj","live":true,"channelId":7,"chatroomId":9,"userId":8}))));
+        assert_eq!(a.handle(Key::Ok), Action::Play("rayj".into()));
+        assert_eq!(a.take_out(), vec![Req::ChatStart { slug: "rayj".into(), channel_id: 7, user_id: 8, chatroom_id: 9 }]);
+        a.apply(Res::Chat("rayj".into(), ChatEvent::Line(crate::chat::ChatLine { id: "1".into(), user: "u".into(), color: 0, badges: vec![], runs: vec![] })));
+        a.apply(Res::Chat("other".into(), ChatEvent::Status("x".into())));
+        assert_eq!(a.chat.lines.len(), 1);
+        assert!(a.chat.visible);
+        a.handle(Key::Right);
+        assert!(!a.chat.visible);
+        assert_eq!(a.handle(Key::Back), Action::Stop);
+        assert_eq!(a.take_out(), vec![Req::ChatStop]);
+    }
+
+    #[test]
+    fn failed_follow_is_undone() {
+        let mut a = App::live();
+        a.apply(Res::Channel("rayj".into(), Ok(json!({"slug":"rayj","name":"RayJ","live":false}))));
+        a.open_channel("rayj");
+        a.handle(Key::Ok);
+        assert!(a.data.is_following("rayj"));
+        a.apply(Res::Follow { slug: "rayj".into(), follow: true, result: Err("kick 401".into()) });
+        assert!(!a.data.is_following("rayj"));
+        assert!(a.toast.is_some());
     }
 }

@@ -191,7 +191,7 @@ fn sync_player(app: &mut App, sess: &Session) -> bool {
     match &sh.phase {
         Phase::Opening => { app.player.loading = true; app.player.status = "Connecting…".into(); }
         Phase::Starting => { app.player.loading = true; app.player.status = format!("{}  ·  starting", sh.label); }
-        Phase::Playing => { app.player.loading = false; app.player.status = format!("{}  ·  live  ·  OK for stats  ·  Back to return", sh.label); }
+        Phase::Playing => { app.player.loading = false; app.player.status = format!("{}  ·  live  ·  OK for stats  ·  Right: chat  ·  Back to return", sh.label); }
         Phase::Ended => { app.player.loading = false; app.player.error = Some("The stream ended.".into()); }
         Phase::Failed(e) => { app.player.loading = false; app.player.error = Some(e.clone()); }
     }
@@ -209,7 +209,9 @@ pub fn run(tune: Tune, stop: Arc<AtomicBool>, t0_ms: u64) -> i32 {
     push_mark("process start");
     *APPID.lock().unwrap() = std::env::var("APPID").unwrap_or_else(|_| "com.tvcontrol.nativeplayer".into());
     let gate = Arc::new(AtomicBool::new(false));
-    let mut app = App::new(kick_ui::data::fake());
+    // Real data: requests go to kick-daemon on worker threads (backend.rs); replies are applied each loop.
+    let mut app = App::live();
+    let backend = crate::backend::Backend::start(&tune.daemon);
     app.set_time(now_ms());
     // Deep link: start the session (network) before SDL init; the NDL load waits on the gate for the window.
     let mut session: Option<Session> = None;
@@ -247,6 +249,7 @@ pub fn run(tune: Tune, stop: Arc<AtomicBool>, t0_ms: u64) -> i32 {
         let mut script = tune.keys.as_deref().map(crate::keyscript::Script::new);
         if script.is_some() { log("key script active"); }
         let mut key_at: Option<Instant> = None;
+        let mut chat_drawn = Instant::now();
         let (mut lat_n, mut lat_sum, mut lat_max) = (0u64, 0f64, 0f64);
         'main: while !stop.load(Ordering::Relaxed) {
             app.set_time(now_ms());
@@ -318,12 +321,21 @@ pub fn run(tune: Tune, stop: Arc<AtomicBool>, t0_ms: u64) -> i32 {
             if let Some(s) = &session {
                 if last_sync.elapsed() >= Duration::from_millis(250) { last_sync = Instant::now(); if sync_player(&mut app, s) { dirty = true; } }
             }
+            // daemon replies, images, chat; then hand new requests to the backend
+            for _ in 0..64 {
+                match backend.rx.try_recv() { Ok(r) => { if app.apply(r) { dirty = true; } } Err(_) => break }
+            }
+            // chat lines arrive in bursts: redraw at most 4 times a second for them
+            if app.chat.dirty && app.playing().is_some() && chat_drawn.elapsed() >= Duration::from_millis(250) { app.chat.dirty = false; chat_drawn = Instant::now(); if app.chat.visible { dirty = true; } }
+            for r in app.take_out() { backend.send(r); }
             let osd = app.osd_visible();
             if osd != osd_was { osd_was = osd; dirty = true; }
             if app.toast.is_some() { dirty |= app.set_time(now_ms()); }
+            for r in app.take_out() { backend.send(r); }
             if dirty {
                 let t = Instant::now();
                 kick_ui::render::render(&app, &mut cv, &mut fonts);
+                for w in app.imgs.take_wants() { backend.image(w); }
                 let tr = t.elapsed().as_secs_f64() * 1000.0;
                 SDL_UpdateTexture(tex, std::ptr::null(), cv.px.as_ptr() as *const c_void, 1920 * 4);
                 SDL_RenderCopy(ren, tex, std::ptr::null(), std::ptr::null());
