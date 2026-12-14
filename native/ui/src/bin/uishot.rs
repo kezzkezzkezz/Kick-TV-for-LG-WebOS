@@ -27,6 +27,8 @@ fn scenes() -> Vec<(&'static str, Vec<Key>, Option<fn(&mut App)>)> {
         ("13-player-osd", vec![Ok, Ok], Some(|a: &mut App| { a.player.loading = false; a.player.status = "1080p60  ·  live  ·  OK for stats  ·  Back to return".into(); })),
         ("14-player-stats", vec![Ok, Ok, Ok], Some(|a: &mut App| { a.player.loading = false; a.player.osd_until_ms = 0; a.player.stats = Some("1080p60 1920x1080   fed 20236 frames   stalls 0   abuf 112 ms   vq 2   A/V -58 ms   clock audio   ahead 7.4 s".into()); })),
         ("15-player-error", vec![Ok, Ok], Some(|a: &mut App| { a.player.loading = false; a.player.error = Some("nightowl is offline. The stream ended or the channel stopped broadcasting.".into()); })),
+        ("17-browse-scrolled-1", vec![Back, Down, Right, Down, Down], None),
+        ("18-browse-scrolled-2", vec![Back, Down, Right, Down, Down, Down, Down], None),
         ("16-follow-toast", vec![Back, Down, Right, Right, Ok, Right, Ok], None),
     ]
 }

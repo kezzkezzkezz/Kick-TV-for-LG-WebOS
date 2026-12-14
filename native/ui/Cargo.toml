@@ -1,6 +1,6 @@
 [package]
 name = "kick-ui"
-version = "0.5.0"
+version = "0.5.1"
 edition = "2021"
 description = "Kick TV native UI kit: software canvas, fonts, focus engine, screens (renders the same pixels on the TV and in tests)"
 license = "MIT"

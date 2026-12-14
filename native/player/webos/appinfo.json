@@ -1,6 +1,6 @@
 {
   "id": "com.tvcontrol.nativeplayer",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "vendor": "tvcontrol",
   "type": "native",
   "main": "kickplayer",

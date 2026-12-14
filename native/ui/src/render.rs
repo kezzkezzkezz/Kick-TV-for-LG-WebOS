@@ -4,7 +4,6 @@ use crate::canvas::{rgb, rgba, with_alpha, Argb, Canvas, Rect};
 use crate::chat::{Badge, ChatLine, Run};
 use crate::data::{fmt_count, NetState, Stream};
 use crate::images::{Fit, Images, Img};
-use crate::focus::scroll_row;
 use crate::text::{Fonts, Weight};
 use crate::theme::*;
 
@@ -38,9 +37,10 @@ pub fn render(app: &App, cv: &mut Canvas, f: &mut Fonts) {
 
 fn focus_ring(cv: &mut Canvas, r: Rect, rad: i32) { cv.stroke_round(Rect::new(r.x - 8, r.y - 8, r.w + 16, r.h + 16), rad + 8, FOCUS_T, GREEN); }
 
-fn header(cv: &mut Canvas, f: &mut Fonts, title: &str, sub: &str) {
-    let w = f.draw(cv, CONTENT_X, 56, title, Weight::SemiBold, 52, TEXT);
-    if !sub.is_empty() { f.draw(cv, CONTENT_X + w + 24, 70, sub, Weight::Regular, 26, TEXT2); }
+/// Screen title; offy scrolls it with the content below it (Browse and Following scroll as one page).
+fn header(cv: &mut Canvas, f: &mut Fonts, title: &str, sub: &str, offy: i32) {
+    let w = f.draw(cv, CONTENT_X, 56 + offy, title, Weight::SemiBold, 52, TEXT);
+    if !sub.is_empty() { f.draw(cv, CONTENT_X + w + 24, 70 + offy, sub, Weight::Regular, 26, TEXT2); }
 }
 
 fn sidebar(app: &App, cv: &mut Canvas, f: &mut Fonts) {
@@ -139,8 +139,8 @@ fn card(cv: &mut Canvas, f: &mut Fonts, imgs: &Images, x: i32, y: i32, s: &Strea
 
 fn following(app: &App, cv: &mut Canvas, f: &mut Fonts) {
     let (items, rows, cols, nlive) = app.following_layout();
-    header(cv, f, "Following", &format!("{} live  ·  {} followed", nlive, items.len()));
     if items.is_empty() {
+        header(cv, f, "Following", &format!("{} live  ·  {} followed", nlive, items.len()), 0);
         let t = if !app.data.have_state { if matches!(app.data.net, NetState::Down(_)) { "Can't reach the Kick service yet." } else { "Loading your channels…" } } else { "Follow channels from Browse or Search and they show up here." };
         f.draw(cv, CONTENT_X, 200, t, Weight::Regular, 30, TEXT2);
         return;
@@ -156,6 +156,7 @@ fn following(app: &App, cv: &mut Canvas, f: &mut Fonts) {
     let fr = rows[focus];
     let scroll = (row_y(fr) + CARD_H - (H - 60)).max(0);
     let offy = -scroll;
+    header(cv, f, "Following", &format!("{} live  ·  {} followed", nlive, items.len()), offy);
     if nlive > 0 {
         let w = f.draw(cv, CONTENT_X, 160 + offy, "Live now", Weight::SemiBold, 30, TEXT);
         f.draw(cv, CONTENT_X + w + 14, 160 + offy, &nlive.to_string(), Weight::SemiBold, 30, GREEN);
@@ -176,32 +177,34 @@ fn following(app: &App, cv: &mut Canvas, f: &mut Fonts) {
 fn browse(app: &App, cv: &mut Canvas, f: &mut Fonts) {
     let items = app.browse_items();
     let total: u32 = items.iter().map(|s| s.viewers).sum();
-    header(cv, f, "Browse", &format!("{} live  ·  {} watching", items.len(), fmt_count(total)));
+    // The title, the category chips and the tiles are one page: they scroll up and out together.
+    let focus = app.br_idx.min(items.len().saturating_sub(1));
+    let tiles_y = |row: i32| 268 + row * ROW_PITCH;
+    let offy = if app.br_in_chips || items.is_empty() { 0 } else { -(tiles_y((focus / CARD_COLS) as i32) + CARD_H - (H - 60)).max(0) };
+    header(cv, f, "Browse", &format!("{} live  ·  {} watching", items.len(), fmt_count(total)), offy);
     let mut x = CONTENT_X;
     for (i, c) in app.chips().iter().enumerate() {
         let w = f.measure(c, Weight::SemiBold, 26) + 52;
-        let r = Rect::new(x, 160, w, 60);
+        let r = Rect::new(x, 160 + offy, w, 60);
         let sel = i == app.br_chip;
         cv.fill_round(r, 30, if sel { GREEN } else { CARD });
-        f.draw(cv, x + 26, 172, c, Weight::SemiBold, 26, if sel { GREEN_INK } else { TEXT });
+        f.draw(cv, x + 26, 172 + offy, c, Weight::SemiBold, 26, if sel { GREEN_INK } else { TEXT });
         if app.br_in_chips && !app.side && sel { focus_ring(cv, r, 30); }
         x += w + 16;
     }
-    let focus = app.br_idx.min(items.len().saturating_sub(1));
     if items.is_empty() {
         let t = if app.data.browse_loading { "Loading live channels…".to_string() } else if let Some(e) = &app.data.browse_err { format!("Couldn't load Browse ({e}). Retrying when the service answers.") } else { "Nobody is live here right now.".to_string() };
         f.draw(cv, CONTENT_X, 280, &t, Weight::Regular, 30, TEXT2);
     }
-    let first = scroll_row(0, focus / CARD_COLS, 2).max(if focus / CARD_COLS >= 2 { focus / CARD_COLS - 1 } else { 0 });
     for (i, s) in items.iter().enumerate() {
-        let row = (i / CARD_COLS) as i32 - first as i32;
-        if row < -1 || row > 3 { continue; }
-        card(cv, f, &app.imgs, CONTENT_X + (i % CARD_COLS) as i32 * (CARD_W + GAP), 268 + row * ROW_PITCH, s, !app.side && !app.br_in_chips && i == focus);
+        let y = tiles_y((i / CARD_COLS) as i32) + offy;
+        if y > H || y + CARD_H < 0 { continue; }
+        card(cv, f, &app.imgs, CONTENT_X + (i % CARD_COLS) as i32 * (CARD_W + GAP), y, s, !app.side && !app.br_in_chips && i == focus);
     }
 }
 
 fn categories(app: &App, cv: &mut Canvas, f: &mut Fonts) {
-    header(cv, f, "Categories", &format!("{} categories", app.data.categories.len()));
+    header(cv, f, "Categories", &format!("{} categories", app.data.categories.len()), 0);
     if app.data.categories.is_empty() { f.draw(cv, CONTENT_X, 200, "Loading categories…", Weight::Regular, 30, TEXT2); }
     let gap = 28;
     let w = (CONTENT_W - gap * (CAT_COLS as i32 - 1)) / CAT_COLS as i32;
@@ -229,7 +232,7 @@ fn categories(app: &App, cv: &mut Canvas, f: &mut Fonts) {
 }
 
 fn search(app: &App, cv: &mut Canvas, f: &mut Fonts) {
-    header(cv, f, "Search", "");
+    header(cv, f, "Search", "", 0);
     let qb = Rect::new(CONTENT_X, 160, 672, 76);
     cv.fill_round(qb, 12, CARD);
     if app.query.is_empty() {

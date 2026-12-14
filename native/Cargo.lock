@@ -379,7 +379,7 @@ checksum = "00810f1d8b74be64b13dbf3db89ac67740615d6c891f0e7b6179326533011a07"
 
 [[package]]
 name = "kick-ui"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "ab_glyph",
  "image-webp",
@@ -390,7 +390,7 @@ dependencies = [
 
 [[package]]
 name = "kickplayer"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "kick-ui",
  "rustls",

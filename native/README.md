@@ -28,6 +28,10 @@ The native Rust Kick app for rooted LG webOS 5 TVs. It has no JS, Python or Node
   - All window/app events are logged raw, so the offsets can be checked on the TV.
 - **Sessions (`session.rs`):** each play is a session: sink preload, then the network, then the pacer. Stopping it (Back, suspend, a new channel) joins it and unloads the decoder.
 
+## 0.5.1: Browse scrolls as one page
+
+Kierran's report from the TV: on Browse the category chips stayed put and the tiles scrolled over them (chip text showed through the gaps between tile columns). Now the title, the chip row and the tiles scroll up and out together, the same way the web app's Browse works (its chips sit inside the scroller). Following's title scrolls with its content too. \`ui/tests/walk.rs\` (\`browse_chips_scroll_away_with_the_tiles\`) fails on 0.5.0's render and passes now; \`uishot\` has two scrolled-Browse scenes (17, 18).
+
 ## N2: real data from kick-daemon (v0.5.0)
 
 The fake data is gone: every screen is filled from kick-daemon on `127.0.0.1:8787` (`--daemon` / `tune` to change).
