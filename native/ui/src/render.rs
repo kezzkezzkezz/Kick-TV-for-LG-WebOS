@@ -301,46 +301,98 @@ fn button(cv: &mut Canvas, f: &mut Fonts, x: i32, y: i32, label: &str, primary: 
     r.w
 }
 
+const VOD_COLS: usize = 4;
+const VOD_W: i32 = (W - 96 - 96 - 32 * (VOD_COLS as i32 - 1)) / VOD_COLS as i32;
+const VOD_TH: i32 = VOD_W * 9 / 16;
+
+/// Channel profile: header (avatar, name, live/offline, viewers, title), Watch live + Follow, and Past streams.
 fn channel(app: &App, cv: &mut Canvas, f: &mut Fonts, slug: &str) {
     let Some(s) = app.data.find(slug).cloned() else {
         f.draw(cv, 120, 120, "Channel not found", Weight::SemiBold, 44, TEXT);
         return;
     };
-    let pv = Rect::new(96, 112, 1056, 594);
+    let pv = Rect::new(96, 72, 800, 450);
     thumb(cv, f, &app.imgs, pv, &s, 18);
-    let x = pv.right() + 72;
+    let x = pv.right() + 64;
     let cw = W - x - 96;
-    avatar(cv, f, &app.imgs, x + 48, 160, 48, &s);
-    f.draw_fit(cv, x + 120, 112, &s.name, Weight::Bold, 48, cw - 120, TEXT);
+    avatar(cv, f, &app.imgs, x + 44, 116, 44, &s);
+    f.draw_fit(cv, x + 108, 72, &s.name, Weight::Bold, 46, cw - 108, TEXT);
     let fol = if s.followers > 0 { format!("{} followers", fmt_count(s.followers)) } else if s.loaded { String::new() } else { "Loading…".into() };
-    f.draw(cv, x + 120, 176, &fol, Weight::Regular, 26, TEXT2);
-    let mut y = 262;
+    f.draw(cv, x + 108, 132, &fol, Weight::Regular, 26, TEXT2);
+    let mut y = 206;
     if s.live {
         let bw = badge_live(cv, f, x, y);
         let up = s.uptime_at(app.now_ms);
         let info = if up.is_empty() { format!("{} viewers", fmt_count(s.viewers)) } else { format!("{} viewers  ·  live for {up}", fmt_count(s.viewers)) };
         f.draw(cv, x + bw + 18, y + 2, &info, Weight::SemiBold, 26, TEXT);
-        y += 66;
-        for l in f.wrap(&s.title, Weight::SemiBold, 34, cw, 3) { f.draw(cv, x, y, &l, Weight::SemiBold, 34, TEXT); y += f.line_h(34); }
-        y += 12;
-        f.draw(cv, x, y, &s.category, Weight::Regular, 28, GREEN);
+        y += 58;
+        for l in f.wrap(&s.title, Weight::SemiBold, 32, cw, 2) { f.draw(cv, x, y, &l, Weight::SemiBold, 32, TEXT); y += f.line_h(32); }
+        y += 8;
+        f.draw(cv, x, y, &s.category, Weight::Regular, 26, GREEN);
     } else {
         f.draw(cv, x, y, "Offline", Weight::SemiBold, 34, TEXT2);
-        y += 56;
-        f.draw(cv, x, y, "We'll show it in Following when it goes live.", Weight::Regular, 28, TEXT3);
+        y += 52;
+        f.draw(cv, x, y, "Not live right now. Past streams are below.", Weight::Regular, 26, TEXT3);
     }
     let following = app.data.is_following(slug);
     let by = pv.bottom() - 76;
     let mut bx = x;
-    if s.live { bx += button(cv, f, bx, by, "Watch", true, app.ch_btn == 0) + 24; }
+    let on_btn = app.ch_vod.is_none();
+    if s.live { bx += button(cv, f, bx, by, "Watch live", true, on_btn && app.ch_btn == 0) + 24; }
     let fi = if s.live { 1 } else { 0 };
-    button(cv, f, bx, by, if following { "Following" } else { "Follow" }, false, app.ch_btn == fi);
-    f.draw(cv, 96, H - 110, "OK to select   ·   Back to return", Weight::Regular, 24, TEXT3);
+    button(cv, f, bx, by, if following { "Following" } else { "Follow" }, false, on_btn && app.ch_btn == fi);
+
+    // Past streams
+    let ty = pv.bottom() + 36;
+    let tw = f.draw(cv, 96, ty, "Past streams", Weight::SemiBold, 34, TEXT);
+    let list_ok = app.vods.slug == slug;
+    let items = if list_ok { &app.vods.items[..] } else { &[] };
+    if !items.is_empty() { f.draw(cv, 96 + tw + 20, ty + 10, &format!("{}", items.len()), Weight::Regular, 24, TEXT3); }
+    let cy = ty + 60;
+    if items.is_empty() {
+        let msg = if !list_ok || app.vods.loading { "Loading past streams…".to_string() }
+            else if app.vods.error.is_some() { "Couldn't load past streams.".to_string() }
+            else { "No past streams.".to_string() };
+        f.draw(cv, 96, cy + 40, &msg, Weight::Regular, 28, TEXT3);
+    } else {
+        let focus = app.ch_vod;
+        let first = focus.map(|i| (i / VOD_COLS).saturating_sub(0) * VOD_COLS).unwrap_or(0);
+        // one row visible: scroll horizontally by whole pages of VOD_COLS
+        let page_start = focus.map(|i| i / VOD_COLS * VOD_COLS).unwrap_or(0);
+        let _ = first;
+        for (k, v) in items.iter().enumerate().skip(page_start).take(VOD_COLS) {
+            let cx = 96 + (k - page_start) as i32 * (VOD_W + 32);
+            vod_card(cv, f, &app.imgs, cx, cy, v, focus == Some(k));
+        }
+        if page_start + VOD_COLS < items.len() { f.draw(cv, W - 150, ty + 8, "more ›", Weight::Regular, 24, TEXT3); }
+    }
+    f.draw(cv, 96, H - 44, "OK to select   ·   Down for past streams   ·   Back to return", Weight::Regular, 22, TEXT3);
+}
+
+fn vod_card(cv: &mut Canvas, f: &mut Fonts, imgs: &Images, x: i32, y: i32, v: &crate::vod::Vod, focused: bool) {
+    let r = Rect::new(x, y, VOD_W, VOD_TH);
+    cv.fill_round(r, RADIUS, CARD);
+    if let Some(img) = imgs.get(&v.thumb, VOD_W, VOD_TH, Fit::Cover) { cv.blit(x, y, &img, RADIUS); }
+    let dt = crate::vod::fmt_dur(v.duration_s);
+    let dw = f.measure(&dt, Weight::SemiBold, 20) + 18;
+    cv.fill_round(Rect::new(r.right() - dw - 10, r.bottom() - 40, dw, 30), 6, rgba(0, 0, 0, 180));
+    f.draw(cv, r.right() - dw - 1, r.bottom() - 38, &dt, Weight::SemiBold, 20, TEXT);
+    if !v.playable() {
+        cv.fill_round(Rect::new(x + 10, y + 10, 150, 30), 6, rgba(0, 0, 0, 180));
+        f.draw(cv, x + 20, y + 12, "Unavailable", Weight::SemiBold, 20, TEXT);
+    }
+    let title = if v.title.trim().is_empty() { "Past stream".to_string() } else { v.title.clone() };
+    f.draw_fit(cv, x + 4, y + VOD_TH + 10, &title, Weight::SemiBold, 24, VOD_W - 8, TEXT);
+    let mut meta = crate::vod::fmt_date(&v.start);
+    if v.views > 0 { meta.push_str(&format!("  ·  {} views", fmt_count(v.views.min(u32::MAX as u64) as u32))); }
+    f.draw_fit(cv, x + 4, y + VOD_TH + 44, &meta, Weight::Regular, 21, VOD_W - 8, TEXT2);
+    if focused { focus_ring(cv, Rect::new(x, y, VOD_W, VOD_TH + 80), RADIUS); }
 }
 
 fn player(app: &App, cv: &mut Canvas, f: &mut Fonts, slug: &str) {
     let s = app.data.find(slug).cloned();
     let name = s.as_ref().map(|s| s.name.clone()).unwrap_or_else(|| slug.to_string());
+    if app.player.vod.is_some() { return vod_player(app, cv, f, slug); }
     // No video yet (or none coming): opaque background, so the TV doesn't show an empty video plane.
     if app.player.loading || app.player.error.is_some() { cv.fill_rect(Rect::new(0, 0, W, H), BG); }
     if let Some(e) = &app.player.error {
@@ -388,6 +440,54 @@ const BADGE_H: i32 = 22;
 enum Item { Img(std::rc::Rc<Img>), Gap(i32), Badge(std::rc::Rc<Img>), Word(String, Weight, Argb, i32) }
 
 /// Procedural role badges (the web app's inline SVGs), rendered once per size and cached in Images.
+/// Past stream playback: no chat; OSD with title, progress bar and elapsed / total, paused state.
+fn vod_player(app: &App, cv: &mut Canvas, f: &mut Fonts, slug: &str) {
+    let v = app.player.vod.as_ref().unwrap();
+    let name = app.data.find(slug).map(|s| s.name.clone()).unwrap_or_else(|| slug.to_string());
+    if app.player.loading || app.player.error.is_some() { cv.fill_rect(Rect::new(0, 0, W, H), BG); }
+    if let Some(e) = &app.player.error {
+        let r = Rect::new((W - 900) / 2, (H - 260) / 2, 900, 260);
+        cv.fill_round(r, 20, with_alpha(CARD, 240));
+        let head = if e.starts_with("This past stream has finished") { "Past stream finished".to_string() } else { "Can't play this past stream".to_string() };
+        f.draw(cv, r.x + 48, r.y + 44, &head, Weight::SemiBold, 40, TEXT);
+        for (k, l) in f.wrap(e, Weight::Regular, 28, r.w - 96, 2).iter().enumerate() { f.draw(cv, r.x + 48, r.y + 110 + k as i32 * 36, l, Weight::Regular, 28, TEXT2); }
+        f.draw(cv, r.x + 48, r.bottom() - 60, "Back to the profile", Weight::Regular, 24, TEXT3);
+        return;
+    }
+    if app.player.loading {
+        let t = "Loading…";
+        let w = f.measure(t, Weight::SemiBold, 34);
+        cv.fill_round(Rect::new((W - w) / 2 - 40, H / 2 - 44, w + 80, 88), 44, rgba(0, 0, 0, 150));
+        f.draw(cv, (W - w) / 2, H / 2 - 22, t, Weight::SemiBold, 34, TEXT);
+    }
+    if app.player.paused && !app.player.loading {
+        let r = Rect::new(W / 2 - 70, H / 2 - 70, 140, 140);
+        cv.fill_circle(W / 2, H / 2, 70, rgba(0, 0, 0, 150));
+        cv.fill_rect(Rect::new(r.x + 44, r.y + 36, 18, 68), TEXT);
+        cv.fill_rect(Rect::new(r.x + 78, r.y + 36, 18, 68), TEXT);
+    }
+    if app.osd_visible() || app.player.paused {
+        cv.fill_vgrad(Rect::new(0, H - 320, W, 320), rgba(0, 0, 0, 0), rgba(0, 0, 0, 215));
+        let bw = f.measure("PAST STREAM", Weight::Bold, 20) + 20;
+        cv.fill_round(Rect::new(96, H - 236, bw, 32), 6, CARD_HI);
+        f.draw(cv, 106, H - 234, "PAST STREAM", Weight::Bold, 20, TEXT);
+        f.draw(cv, 96 + bw + 18, H - 238, &name, Weight::Bold, 30, TEXT2);
+        let title = if v.vod.title.trim().is_empty() { "Past stream".to_string() } else { v.vod.title.clone() };
+        f.draw_fit(cv, 96, H - 196, &title, Weight::SemiBold, 38, W - 192, TEXT);
+        // progress bar
+        let (bx, bw2, by) = (96, W - 192 - 330, H - 120);
+        cv.fill_round(Rect::new(bx, by, bw2, 12), 6, rgba(255, 255, 255, 60));
+        let pos = app.player.pos_ms.min(app.player.dur_ms.max(1));
+        let fill = if app.player.dur_ms > 0 { (bw2 as u64 * pos / app.player.dur_ms) as i32 } else { 0 };
+        if fill > 0 { cv.fill_round(Rect::new(bx, by, fill.max(12), 12), 6, GREEN); }
+        cv.fill_circle(bx + fill, by + 6, 13, TEXT);
+        let t = format!("{} / {}", crate::vod::fmt_dur(app.player.pos_ms / 1000), crate::vod::fmt_dur(app.player.dur_ms / 1000));
+        f.draw(cv, bx + bw2 + 30, by - 16, &t, Weight::SemiBold, 30, TEXT);
+        let hint = if app.player.paused { "Paused  ·  OK to play" } else { "OK to pause" };
+        f.draw(cv, 96, H - 80, &format!("{hint}  ·  Left/Right 10 s  ·  hold Left/Right 60 s  ·  Back to the profile"), Weight::Regular, 24, TEXT2);
+    }
+}
+
 fn role_badge(imgs: &Images, f: &mut Fonts, kind: &str) -> Option<std::rc::Rc<Img>> {
     let key = format!("role:{kind}:{BADGE_H}");
     if let Some(i) = imgs.local(&key) { return Some(i); }

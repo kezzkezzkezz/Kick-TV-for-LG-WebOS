@@ -133,10 +133,42 @@ fn handle(addr: &str, r: Req, tx: &Sender<Res>, batch: &AtomicU8) {
             let v = res_of(call("follow", json!({ "slug": slug, "name": name, "follow": follow })), tx);
             Res::Follow { slug, follow, result: v }
         }
+        Req::Videos(slug) => { let r = videos(addr, &slug, tx); Res::Videos(slug, r) }
         Req::SendChat(text) => Res::ChatSent(res_of(call("sendChat", json!({ "content": text })), tx)),
         Req::ChatStart { .. } | Req::ChatStop => return,
     };
     let _ = tx.send(out);
+}
+
+fn safe_slug(s: &str) -> bool { !s.is_empty() && s.len() <= 60 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') }
+
+/// Past streams: kick.com/api/v2/channels/<slug>/videos through the daemon's /rpc/fetch (same Kick client and
+/// Cloudflare handling as every other Kick call), then web.kick.com/api/v1/channels/<id>/videos directly for the
+/// signed per-video thumbnails. If the v2 list fails, the web list alone is used.
+fn videos(addr: &str, slug: &str, tx: &Sender<Res>) -> Result<(String, Option<String>), String> {
+    if !safe_slug(slug) { return Err("bad channel name".into()); }
+    let agent = crate::hls::agent();
+    let v2 = res_of(daemon::rpc(addr, "fetch", &json!({ "path": format!("/api/v2/channels/{slug}/videos") }), RPC_TIMEOUT), tx)
+        .and_then(|v| {
+            let st = v.get("status").and_then(Value::as_u64).unwrap_or(0);
+            let body = v.get("body").and_then(Value::as_str).unwrap_or("").to_string();
+            if st == 200 { Ok(body) } else { Err(format!("kick {st}")) }
+        });
+    let mut cid = v2.as_ref().ok().and_then(|b| serde_json::from_str::<Value>(b).ok())
+        .and_then(|j| j.as_array().and_then(|a| a.first()).and_then(|x| x.get("channel_id")).and_then(Value::as_u64)).unwrap_or(0);
+    if cid == 0 {
+        if let Ok(v) = daemon::rpc(addr, "channel", &json!({ "slug": slug }), RPC_TIMEOUT) {
+            cid = v.get("channel").and_then(|c| c.get("channelId")).and_then(Value::as_u64).unwrap_or(0);
+        }
+    }
+    let web = if cid > 0 {
+        crate::hls::get(&agent, &format!("https://web.kick.com/api/v1/channels/{cid}/videos"), 4 << 20).ok().map(|b| String::from_utf8_lossy(&b).into_owned())
+    } else { None };
+    match (v2, web) {
+        (Ok(b), w) => Ok((b, w)),
+        (Err(_), Some(w)) => Ok((String::new(), Some(w))),
+        (Err(e), None) => Err(e),
+    }
 }
 
 /// Live status for many slugs: one channelBatch call when the daemon has it, else /rpc/channel per slug (4 at a time).

@@ -13,3 +13,4 @@ pub mod render;
 pub mod shot;
 pub mod text;
 pub mod theme;
+pub mod vod;

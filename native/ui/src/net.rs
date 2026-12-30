@@ -21,6 +21,8 @@ pub enum Req {
     /// Start chat for the playing channel (chatConnection, 7TV, subscriber badges, Pusher socket)
     ChatStart { slug: String, channel_id: u64, user_id: u64, chatroom_id: u64 },
     ChatStop,
+    /// Past streams of a channel: /rpc/fetch /api/v2/channels/<slug>/videos, plus the web list for thumbnails
+    Videos(String),
     /// /rpc/sendChat: a message from the TV's signed-in Kick account to the channel the TV is playing
     SendChat(String),
 }
@@ -46,6 +48,8 @@ pub enum Res {
     Image(String, Option<Img>),
     /// Answer to SendChat
     ChatSent(Result<Value, String>),
+    /// Past streams list JSON for slug (v2 body), and the web list body when it could be fetched
+    Videos(String, Result<(String, Option<String>), String>),
     /// Chat for slug
     Chat(String, ChatEvent),
 }

@@ -6,15 +6,19 @@ use crate::data::{parse_account, parse_categories, parse_followed, parse_streams
 use crate::images::Images;
 use crate::net::{ChatEvent, Req, Res};
 use crate::focus::{grid, rows_move, Dir};
+use crate::vod::{self, Vod};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Key { Up, Down, Left, Right, Ok, Back, Exit, Red, Green, Yellow, Blue, Char(char) }
+pub enum Key { Up, Down, Left, Right, Ok, Back, Exit, Red, Green, Yellow, Blue, Char(char),
+    /// Remote media keys (when the TV delivers them): play/pause, rewind, fast forward.
+    PlayPause, Rewind, FastForward }
 
 /// LG remote: SDL scancode (LG fork offset 20) and keysym (offset 24). Escape/Enter for desktop testing.
 pub fn key_from_lg(scancode: i32, sym: i32) -> Option<Key> {
     Some(match scancode {
         82 => Key::Up, 81 => Key::Down, 80 => Key::Left, 79 => Key::Right, 40 | 88 => Key::Ok,
-        482 => Key::Back, 486 => Key::Red, 487 => Key::Green, 488 => Key::Yellow, 489 => Key::Blue,
+        482 => Key::Back,
+        261 => Key::PlayPause, 285 => Key::Rewind, 286 => Key::FastForward, 486 => Key::Red, 487 => Key::Green, 488 => Key::Yellow, 489 => Key::Blue,
         30..=38 => Key::Char((b'1' + (scancode - 30) as u8) as char), 39 => Key::Char('0'),
         _ => match sym {
             27 | 0x4000010e => Key::Back,
@@ -36,8 +40,30 @@ impl Nav {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Layer { Channel(String), Player(String) }
 
+/// What the player layer is playing.
 #[derive(Clone, Debug, PartialEq)]
-pub enum Action { None, Redraw, Play(String), Stop, Exit }
+pub struct VodPlay {
+    pub slug: String,
+    pub vod: Vod,
+    /// Where playback starts (a seek restarts the session here).
+    pub start_ms: u64,
+}
+
+/// Past streams of one channel, for its profile.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct VodList {
+    pub slug: String,
+    pub items: Vec<Vod>,
+    pub loading: bool,
+    pub error: Option<String>,
+}
+
+/// VOD seek steps.
+pub const SEEK_SHORT_MS: i64 = 10_000;
+pub const SEEK_LONG_MS: i64 = 60_000;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Action { None, Redraw, Play(String), PlayVod, SeekVod, Pause(bool), Stop, Exit }
 
 pub const CARD_COLS: usize = 4;
 pub const CAT_COLS: usize = 6;
@@ -66,6 +92,14 @@ pub struct PlayerView {
     pub status: String,
     pub stats: Option<String>,
     pub show_stats: bool,
+    /// Playing a past stream (no chat, seek, progress bar).
+    pub vod: Option<VodPlay>,
+    pub paused: bool,
+    /// Position and length reported by the player session.
+    pub pos_ms: u64,
+    pub dur_ms: u64,
+    /// A seek waiting for the shell (absolute ms).
+    pub seek_to: Option<u64>,
     pub osd_until_ms: u64,
     pub loading: bool,
     pub error: Option<String>,
@@ -87,6 +121,9 @@ pub struct App {
     pub res_idx: usize,
     pub layers: Vec<Layer>,
     pub ch_btn: usize,
+    /// Profile: Some(i) while the focus is on past stream i (ch_btn is the button row).
+    pub ch_vod: Option<usize>,
+    pub vods: VodList,
     pub dialog: Option<usize>,
     pub player: PlayerView,
     pub toast: Option<(String, u64)>,
@@ -111,7 +148,7 @@ pub const SEARCH_DEBOUNCE_MS: u64 = 450;
 impl App {
     pub fn new(data: Data) -> App {
         App { data, nav: Nav::Following, side: false, side_idx: 0, fol_idx: 0, br_chip: 0, br_in_chips: false, br_idx: 0, cat_idx: 0,
-            query: String::new(), kb_idx: 0, in_results: false, res_idx: 0, layers: vec![], ch_btn: 0, dialog: None,
+            query: String::new(), kb_idx: 0, in_results: false, res_idx: 0, layers: vec![], ch_btn: 0, ch_vod: None, vods: VodList::default(), dialog: None,
             player: PlayerView::default(), toast: None, now_ms: 0, out: vec![], imgs: Images::default(),
             chat: ChatView { visible: true, ..Default::default() }, compose: None, br_extra: None, search_due: None, last_refresh_ms: 0, chat_started: None }
     }
@@ -209,6 +246,24 @@ impl App {
                             else { crate::data::short(&e, 90) });
                     }
                 }
+                true
+            }
+            Res::Videos(slug, res) => {
+                if slug != self.vods.slug { return false; }
+                self.vods.loading = false;
+                match res {
+                    Ok((v2, web)) => {
+                        let mut list = vod::parse_list(&v2);
+                        let w = web.as_deref().and_then(|t| vod::parse_list(t).ok());
+                        if list.is_err() { if let Some(w) = &w { list = Ok(w.clone()); } }
+                        match list {
+                            Ok(mut l) => { if let Some(w) = &w { vod::merge_thumbs(&mut l, w); } self.vods.items = l; self.vods.error = None; }
+                            Err(e) => self.vods.error = Some(e),
+                        }
+                    }
+                    Err(e) => self.vods.error = Some(e),
+                }
+                if let Some(i) = self.ch_vod { if i >= self.vods.items.len() { self.ch_vod = if self.vods.items.is_empty() { None } else { Some(self.vods.items.len() - 1) }; } }
                 true
             }
             Res::Chat(slug, ev) => {
@@ -310,7 +365,15 @@ impl App {
     fn poke_osd(&mut self) { self.player.osd_until_ms = self.now_ms + 5000; }
     fn toast(&mut self, s: &str) { self.toast = Some((s.to_string(), self.now_ms + 2500)); }
 
-    pub fn open_channel(&mut self, slug: &str) { self.layers.push(Layer::Channel(slug.to_string())); self.ch_btn = 0; self.out.push(Req::Channel(slug.to_string())); }
+    /// Profile of a channel: live status and its past streams.
+    pub fn open_channel(&mut self, slug: &str) {
+        self.layers.push(Layer::Channel(slug.to_string()));
+        self.ch_btn = 0;
+        self.ch_vod = None;
+        self.vods = VodList { slug: slug.to_string(), loading: true, ..Default::default() };
+        self.out.push(Req::Channel(slug.to_string()));
+        self.out.push(Req::Videos(slug.to_string()));
+    }
     /// Deep link / Watch: push the player layer.
     pub fn open_player(&mut self, slug: &str) -> Action {
         self.layers.push(Layer::Player(slug.to_string()));
@@ -320,6 +383,41 @@ impl App {
         self.chat_started = None;
         self.restart_chat(slug);
         Action::Play(slug.to_string())
+    }
+
+    /// Play a past stream from the profile (player layer on top of the profile).
+    pub fn open_vod(&mut self, slug: &str, v: Vod) -> Action {
+        self.layers.push(Layer::Player(slug.to_string()));
+        let dur = v.duration_s * 1000;
+        self.player = PlayerView { loading: true, status: "Loading…".into(), dur_ms: dur, vod: Some(VodPlay { slug: slug.to_string(), vod: v, start_ms: 0 }), ..Default::default() };
+        self.poke_osd();
+        self.chat.reset("");
+        self.chat_started = None;
+        Action::PlayVod
+    }
+
+    pub fn playing_vod(&self) -> bool { self.playing().is_some() && self.player.vod.is_some() }
+
+    /// Shell took the pending seek.
+    pub fn take_seek(&mut self) -> Option<u64> { self.player.seek_to.take() }
+
+    fn vod_seek(&mut self, delta_ms: i64) -> Action {
+        let dur = self.player.dur_ms;
+        let cur = self.player.seek_to.unwrap_or(self.player.pos_ms) as i64;
+        let mut t = (cur + delta_ms).max(0);
+        if dur > 0 { t = t.min(dur as i64 - 1000).max(0); }
+        self.player.seek_to = Some(t as u64);
+        self.player.pos_ms = t as u64;
+        if let Some(v) = self.player.vod.as_mut() { v.start_ms = t as u64; }
+        self.player.loading = true;
+        self.poke_osd();
+        Action::SeekVod
+    }
+
+    fn vod_toggle_pause(&mut self) -> Action {
+        self.player.paused = !self.player.paused;
+        self.poke_osd();
+        Action::Pause(self.player.paused)
     }
 
     pub fn handle(&mut self, k: Key) -> Action {
@@ -342,6 +440,7 @@ impl App {
 
     fn handle_player(&mut self, k: Key) -> Action {
         if self.compose.is_some() { return self.handle_compose(k); }
+        if self.player.vod.is_some() { return self.handle_vod_player(k); }
         match k {
             Key::Yellow => {
                 if self.data.account.oauth { self.compose = Some(Compose::default()); }
@@ -358,6 +457,28 @@ impl App {
             Key::Right | Key::Green | Key::Left => { self.chat.visible = !self.chat.visible; Action::Redraw }
             _ => { self.poke_osd(); Action::Redraw }
         }
+    }
+
+    /// Past stream playback: OK play/pause, Left/Right -/+10 s, long-press Left/Right (see vod_hold) -/+60 s,
+    /// media keys, Back to the profile.
+    fn handle_vod_player(&mut self, k: Key) -> Action {
+        match k {
+            Key::Back => {
+                self.layers.pop(); self.player = PlayerView::default();
+                Action::Stop
+            }
+            Key::Ok | Key::PlayPause => self.vod_toggle_pause(),
+            Key::Left | Key::Rewind => self.vod_seek(-SEEK_SHORT_MS),
+            Key::Right | Key::FastForward => self.vod_seek(SEEK_SHORT_MS),
+            Key::Up | Key::Down => { self.poke_osd(); Action::Redraw }
+            _ => { self.poke_osd(); Action::Redraw }
+        }
+    }
+
+    /// A Left/Right press on a past stream was held: turn the 10 s step already taken into a 60 s step.
+    pub fn vod_hold(&mut self, right: bool) -> Action {
+        if !self.playing_vod() { return Action::None; }
+        self.vod_seek(if right { SEEK_LONG_MS - SEEK_SHORT_MS } else { SEEK_SHORT_MS - SEEK_LONG_MS })
     }
 
     fn handle_compose(&mut self, k: Key) -> Action {
@@ -397,8 +518,25 @@ impl App {
     fn handle_channel(&mut self, k: Key, slug: &str) -> Action {
         let live = self.data.find(slug).map(|s| s.live).unwrap_or(false);
         let nbtn = if live { 2 } else { 1 };
+        let nv = if self.vods.slug == slug { self.vods.items.len() } else { 0 };
+        if let Some(i) = self.ch_vod {
+            let i = i.min(nv.saturating_sub(1));
+            return match k {
+                Key::Back => { self.layers.pop(); Action::Redraw }
+                Key::Up => { self.ch_vod = None; Action::Redraw }
+                Key::Left => { if i > 0 { self.ch_vod = Some(i - 1); Action::Redraw } else { Action::None } }
+                Key::Right => { if i + 1 < nv { self.ch_vod = Some(i + 1); Action::Redraw } else { Action::None } }
+                Key::Ok => {
+                    let v = self.vods.items[i].clone();
+                    if !v.playable() { self.toast("This past stream isn't public on Kick"); return Action::Redraw; }
+                    self.open_vod(slug, v)
+                }
+                _ => Action::None,
+            };
+        }
         match k {
             Key::Back => { self.layers.pop(); Action::Redraw }
+            Key::Down => { if nv > 0 { self.ch_vod = Some(0); Action::Redraw } else { Action::None } }
             Key::Left => { if self.ch_btn > 0 { self.ch_btn -= 1; Action::Redraw } else { Action::None } }
             Key::Right => { if self.ch_btn + 1 < nbtn { self.ch_btn += 1; Action::Redraw } else { Action::None } }
             Key::Ok => {
@@ -722,7 +860,7 @@ mod tests {
         let mut a = App::live();
         a.take_out();
         a.open_channel("rayj");
-        assert_eq!(a.take_out(), vec![Req::Channel("rayj".into())]);
+        assert_eq!(a.take_out(), vec![Req::Channel("rayj".into()), Req::Videos("rayj".into())]);
         a.apply(Res::Channel("rayj".into(), Ok(json!({"slug":"rayj","live":true,"channelId":7,"chatroomId":9,"userId":8}))));
         assert_eq!(a.handle(Key::Ok), Action::Play("rayj".into()));
         assert_eq!(a.take_out(), vec![Req::ChatStart { slug: "rayj".into(), channel_id: 7, user_id: 8, chatroom_id: 9 }]);
@@ -837,4 +975,68 @@ mod tests {
         assert!(a.compose.is_none() && a.playing().is_some());
         assert_eq!(a.handle(Key::Back), Action::Stop);
     }
+}
+
+#[cfg(test)]
+mod vod_tests {
+    use super::*;
+    use crate::data::fake;
+    fn profile(live: bool) -> App {
+        let mut a = App::new(fake());
+        a.handle(Key::Ok); // first Following channel -> profile
+        assert!(matches!(a.top(), Some(Layer::Channel(_))));
+        let slug = match a.top() { Some(Layer::Channel(s)) => s.clone(), _ => unreachable!() };
+        a.apply(Res::Channel(slug.clone(), Ok(serde_json::json!({"slug": slug, "live": live, "channelId": 7, "chatroomId": 9, "userId": 8}))));
+        let body = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/videos-v2-rayj.json")).unwrap();
+        let web = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/videos-web-rayj.json")).unwrap();
+        a.apply(Res::Videos(slug, Ok((body, Some(web)))));
+        a.take_out();
+        a
+    }
+    #[test]
+    fn profile_lists_past_streams_and_plays_one() {
+        let mut a = profile(true);
+        assert_eq!(a.vods.items.len(), 29);
+        assert_eq!((a.ch_btn, a.ch_vod), (0, None), "Watch live focused by default when live");
+        assert_eq!(a.handle(Key::Down), Action::Redraw);
+        assert_eq!(a.ch_vod, Some(0));
+        a.handle(Key::Right);
+        a.handle(Key::Right);
+        assert_eq!(a.ch_vod, Some(2));
+        assert_eq!(a.handle(Key::Ok), Action::PlayVod);
+        assert!(a.playing_vod());
+        assert!(a.take_out().iter().all(|r| !matches!(r, Req::ChatStart { .. })), "no chat for a past stream");
+        assert_eq!(a.handle(Key::Right), Action::SeekVod);
+        assert_eq!(a.take_seek(), Some(10_000));
+        assert_eq!(a.vod_hold(true), Action::SeekVod);
+        assert_eq!(a.take_seek(), Some(60_000));
+        assert_eq!(a.handle(Key::Left), Action::SeekVod);
+        assert_eq!(a.take_seek(), Some(50_000));
+        assert_eq!(a.handle(Key::Ok), Action::Pause(true));
+        assert!(a.player.paused);
+        assert_eq!(a.handle(Key::PlayPause), Action::Pause(false));
+        assert_eq!(a.handle(Key::Left), Action::SeekVod);
+        assert_eq!(a.take_seek(), Some(40_000));
+        for _ in 0..6 { a.handle(Key::Left); }
+        assert_eq!(a.take_seek(), Some(0), "can't seek before the start");
+        assert_eq!(a.handle(Key::Back), Action::Stop);
+        assert!(matches!(a.top(), Some(Layer::Channel(_))), "Back from a past stream returns to the profile");
+        assert_eq!(a.ch_vod, Some(2), "focus stays on the past stream");
+        assert_eq!(a.handle(Key::Back), Action::Redraw);
+        assert!(a.top().is_none(), "Back from the profile returns to where it was opened");
+    }
+    #[test]
+    fn offline_profile_has_no_watch_button_and_live_is_two_presses() {
+        let mut a = profile(false);
+        a.handle(Key::Right);
+        assert_eq!(a.ch_btn, 0, "offline: only Follow");
+        assert_eq!(a.handle(Key::Ok), Action::Redraw);
+        assert!(!a.playing().is_some());
+        let mut b = profile(true);
+        assert_eq!(b.handle(Key::Ok), Action::Play("".into()).clone_with_slug(&b));
+        assert_eq!(b.handle(Key::Back), Action::Stop);
+        assert!(matches!(b.top(), Some(Layer::Channel(_))));
+    }
+    trait C { fn clone_with_slug(&self, b: &App) -> Action; }
+    impl C for Action { fn clone_with_slug(&self, b: &App) -> Action { Action::Play(match b.top() { Some(Layer::Player(s)) => s.clone(), _ => String::new() }) } }
 }

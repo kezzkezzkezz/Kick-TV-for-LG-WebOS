@@ -177,22 +177,74 @@ fn key_of(ev: &[u8; 64]) -> (i32, i32) {
     (i32::from_ne_bytes([ev[20], ev[21], ev[22], ev[23]]), i32::from_ne_bytes([ev[24], ev[25], ev[26], ev[27]]))
 }
 
+/// Start playing a past stream (VOD) from start_ms.
+fn start_vod_session(tune: &Tune, slug: &str, channel_id: u64, uuid: &str, start_ms: u64, t0_ms: u64, gate: &Arc<AtomicBool>) -> Session {
+    log(&format!("play past stream {uuid} of {slug} from {:.0} s", start_ms as f64 / 1000.0));
+    push_mark("vod play requested");
+    let mut t = tune.clone();
+    t.url = None;
+    t.vod = Some(crate::hls::VodTarget { channel_id, uuid: uuid.to_string(), start_ms });
+    let (preload, gate) = (t.preload, gate.clone());
+    Session::start(t, slug, t0_ms, Box::new(move |guess| -> Box<dyn Sink> { Box::new(NdlSink::new(guess, preload, gate.clone())) }))
+}
+
 fn start_session(tune: &Tune, slug: &str, t0_ms: u64, gate: &Arc<AtomicBool>) -> Session {
     log(&format!("play {slug}"));
     push_mark("play requested");
     let (preload, gate) = (tune.preload, gate.clone());
-    Session::start(tune.clone(), slug, t0_ms, Box::new(move |guess| -> Box<dyn Sink> { Box::new(NdlSink::new(guess, preload, gate)) }))
+    Session::start(tune.clone(), slug, t0_ms, Box::new(move |guess| -> Box<dyn Sink> { Box::new(NdlSink::new(guess, preload, gate.clone())) }))
+}
+
+/// Carry out a UI action on the playback session. Returns true when the app should exit.
+fn apply_action(act: Action, session: &mut Option<Session>, app: &mut App, tune: &Tune, gate: &Arc<AtomicBool>, resume_slug: &mut Option<String>, dirty: &mut bool) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    match act {
+        Action::None => {}
+        Action::Redraw => *dirty = true,
+        Action::Play(slug) => {
+            if let Some(s) = session.take() { s.stop(); }
+            *session = Some(start_session(tune, &slug, now_ms(), gate));
+            *dirty = true;
+        }
+        Action::PlayVod => {
+            if let Some(s) = session.take() { s.stop(); }
+            if let Some(v) = app.player.vod.clone() {
+                let cid = if v.vod.channel_id > 0 { v.vod.channel_id } else { app.data.find(&v.slug).map(|s| s.channel_id).unwrap_or(0) };
+                *session = Some(start_vod_session(tune, &v.slug, cid, &v.vod.uuid, v.start_ms, now_ms(), gate));
+            }
+            *dirty = true;
+        }
+        Action::SeekVod => {
+            if let (Some(s), Some(t)) = (session.as_ref(), app.player.seek_to) {
+                if let Some(c) = s.snapshot().vod {
+                    match c.seek(t) {
+                        Some(base) => log(&format!("seek to {:.0} s (segment at {:.0} s)", t as f64 / 1000.0, base as f64 / 1000.0)),
+                        None => log("seek ignored: playlist not loaded yet"),
+                    }
+                }
+            }
+            app.player.seek_to = None;
+            *dirty = true;
+        }
+        Action::Pause(p) => {
+            if let Some(c) = session.as_ref().and_then(|s| s.snapshot().vod) { c.paused.store(p, Relaxed); log(if p { "vod paused" } else { "vod resumed" }); }
+            *dirty = true;
+        }
+        Action::Stop => { if let Some(s) = session.take() { log(&format!("stop {}", s.slug)); s.stop(); } *resume_slug = None; *dirty = true; }
+        Action::Exit => { log("exit"); return true; }
+    }
+    false
 }
 
 /// Copy the session state into the player view. Returns true when something visible changed.
 fn sync_player(app: &mut App, sess: &Session) -> bool {
     let sh = sess.snapshot();
-    let before = (app.player.loading, app.player.error.clone(), app.player.status.clone(), app.player.stats.clone());
+    let before = (app.player.loading, app.player.error.clone(), app.player.status.clone(), app.player.stats.clone(), app.player.pos_ms, app.player.dur_ms, app.player.paused);
     match &sh.phase {
         Phase::Opening => { app.player.loading = true; app.player.status = "Connecting…".into(); }
         Phase::Starting => { app.player.loading = true; app.player.status = format!("{}  ·  starting", sh.label); }
         Phase::Playing => { app.player.loading = false; app.player.status = format!("{}  ·  live  ·  OK for stats  ·  Right: chat  ·  Back to return", sh.label); }
-        Phase::Ended => { app.player.loading = false; app.player.error = Some("The stream ended.".into()); }
+        Phase::Ended => { app.player.loading = false; app.player.error = Some(if app.player.vod.is_some() { "This past stream has finished.".into() } else { "The stream ended.".into() }); }
         Phase::Failed(e) => { app.player.loading = false; app.player.error = Some(e.clone()); }
     }
     if app.player.show_stats {
@@ -202,7 +254,21 @@ fn sync_player(app: &mut App, sess: &Session) -> bool {
                 s.variant, s.width, s.height, s.fed_v, s.stalls, s.abuf_ms, s.vqueue, s.av_ms.map(|v| format!("{v:+.0} ms")).unwrap_or("-".into()), s.clock_src, s.buffered_ahead_ms as f64 / 1000.0, s.reloads));
         }
     }
-    before != (app.player.loading, app.player.error.clone(), app.player.status.clone(), app.player.stats.clone())
+    if let (Some(_), Some(c)) = (&app.player.vod, &sh.vod) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let d = c.dur_ms.load(Relaxed);
+        if d > 0 { app.player.dur_ms = d; }
+        // while a seek is waiting, keep showing the requested position
+        if app.player.seek_to.is_none() && !app.player.loading { app.player.pos_ms = c.pos_ms.load(Relaxed); }
+        if !app.player.loading { app.player.seek_to = None; }
+        app.player.paused = c.paused.load(Relaxed);
+        if matches!(sh.phase, Phase::Playing) {
+            let t = |ms: u64| kick_ui::vod::fmt_dur(ms / 1000);
+            app.player.status = format!("{}  ·  past stream  ·  {} / {}{}  ·  OK pause  ·  Left/Right seek  ·  Back to return", sh.label,
+                t(app.player.pos_ms), t(app.player.dur_ms), if app.player.paused { "  ·  paused" } else { "" });
+        }
+    }
+    before != (app.player.loading, app.player.error.clone(), app.player.status.clone(), app.player.stats.clone(), app.player.pos_ms, app.player.dur_ms, app.player.paused)
 }
 
 /// Loop phases, for finding stalls on the TV: each phase's slowest pass, and a log line for any pass over 300 ms
@@ -249,6 +315,7 @@ pub fn run(tune: Tune, stop: Arc<AtomicBool>, t0_ms: u64) -> i32 {
         let mut ev = [0u8; 64];
         let mut lc = Lifecycle::default();
         let mut resume_slug: Option<String> = None;
+        let mut resume_vod: Option<u64> = None;
         let mut dirty = true;
         let mut osd_was = app.osd_visible();
         let mut last_sync = Instant::now() - Duration::from_secs(1);
@@ -260,7 +327,9 @@ pub fn run(tune: Tune, stop: Arc<AtomicBool>, t0_ms: u64) -> i32 {
         let mut chat_drawn = Instant::now();
         let (mut lat_n, mut lat_sum, mut lat_max) = (0u64, 0f64, 0f64);
         let mut ph = [0f64; 6];
-        'main: while !stop.load(Ordering::Relaxed) {
+        // Left/Right held on a past stream: after 600 ms the 10 s step becomes 60 s, then 60 s more every 500 ms
+        let mut held: Option<(bool, Instant, Instant)> = None; // (right, pressed at, last long step)
+                'main: while !stop.load(Ordering::Relaxed) {
             app.set_time(now_ms());
             let t_poll = Instant::now();
             while SDL_PollEvent(&mut ev) != 0 {
@@ -272,9 +341,21 @@ pub fn run(tune: Tune, stop: Arc<AtomicBool>, t0_ms: u64) -> i32 {
                         let (sc, sym) = key_of(&ev);
                         let k = key_from_lg(sc, sym);
                         log(&format!("KEY down scancode={sc} sym=0x{sym:x} -> {k:?}"));
-                        if let Some(k) = k { key_at = Some(Instant::now()); act = app.handle(k); }
+                        if let Some(k) = k {
+                            key_at = Some(Instant::now());
+                            act = app.handle(k);
+                            if app.playing_vod() && (k == Key::Left || k == Key::Right) && matches!(act, Action::SeekVod) {
+                                let right = k == Key::Right;
+                                if held.map(|h| h.0) != Some(right) { held = Some((right, Instant::now(), Instant::now())); }
+                            } else if k != Key::Left && k != Key::Right { held = None; }
+                        }
                     }
-                    0x301 => {}
+                    0x301 => {
+                        let (sc, sym) = key_of(&ev);
+                        if let (Some(k), Some((right, _, _))) = (key_from_lg(sc, sym), held) {
+                            if (k == Key::Right && right) || (k == Key::Left && !right) { held = None; }
+                        }
+                    }
                     _ => {
                         let we = life::window_event_id(&ev);
                         if ty == life::SDL_WINDOWEVENT || (0x101..=0x106).contains(&ty) {
@@ -286,6 +367,7 @@ pub fn run(tune: Tune, stop: Arc<AtomicBool>, t0_ms: u64) -> i32 {
                                 if let Some(s) = session.take() {
                                     log(&format!("suspend: stopping {} and unloading the decoder", s.slug));
                                     resume_slug = Some(s.slug.clone());
+                                    resume_vod = s.snapshot().vod.map(|c| c.pos_ms.load(Ordering::Relaxed));
                                     s.stop();
                                     app.player.loading = true;
                                     app.player.status = "Paused".into();
@@ -294,7 +376,16 @@ pub fn run(tune: Tune, stop: Arc<AtomicBool>, t0_ms: u64) -> i32 {
                             Some(Life::Resume) => {
                                 push_mark("resume");
                                 if let (Some(slug), Some(p)) = (resume_slug.take(), app.playing().map(|s| s.to_string())) {
-                                    if slug == p { log(&format!("resume: restarting {slug} at the live edge")); session = Some(start_session(&tune, &slug, now_ms(), &gate)); }
+                                    if slug == p {
+                                        match (resume_vod.take(), app.player.vod.clone()) {
+                                            (Some(pos), Some(v)) => {
+                                                let cid = if v.vod.channel_id > 0 { v.vod.channel_id } else { app.data.find(&v.slug).map(|s| s.channel_id).unwrap_or(0) };
+                                                log(&format!("resume: restarting past stream at {:.0} s", pos as f64 / 1000.0));
+                                                session = Some(start_vod_session(&tune, &slug, cid, &v.vod.uuid, pos, now_ms(), &gate));
+                                            }
+                                            _ => { log(&format!("resume: restarting {slug} at the live edge")); session = Some(start_session(&tune, &slug, now_ms(), &gate)); }
+                                        }
+                                    }
                                 }
                                 dirty = true;
                             }
@@ -302,16 +393,14 @@ pub fn run(tune: Tune, stop: Arc<AtomicBool>, t0_ms: u64) -> i32 {
                         }
                     }
                 }
-                match act {
-                    Action::None => {}
-                    Action::Redraw => dirty = true,
-                    Action::Play(slug) => {
-                        if let Some(s) = session.take() { s.stop(); }
-                        session = Some(start_session(&tune, &slug, now_ms(), &gate));
-                        dirty = true;
-                    }
-                    Action::Stop => { if let Some(s) = session.take() { log(&format!("stop {}", s.slug)); s.stop(); } resume_slug = None; dirty = true; }
-                    Action::Exit => { log("exit"); break 'main; }
+                match apply_action(act, &mut session, &mut app, &tune, &gate, &mut resume_slug, &mut dirty) { true => break 'main, false => {} }
+            }
+            if let Some((right, at, last)) = held {
+                if !app.playing_vod() { held = None; }
+                else if at.elapsed() >= Duration::from_millis(600) && last.elapsed() >= Duration::from_millis(500) {
+                    let act = app.vod_hold(right);
+                    held = Some((right, at, Instant::now()));
+                    if apply_action(act, &mut session, &mut app, &tune, &gate, &mut resume_slug, &mut dirty) { break 'main; }
                 }
             }
             note(&mut ph, 0, t_poll.elapsed().as_secs_f64() * 1000.0);
@@ -320,13 +409,7 @@ pub fn run(tune: Tune, stop: Arc<AtomicBool>, t0_ms: u64) -> i32 {
                     log(&format!("SCRIPT {step:?}"));
                     key_at = Some(Instant::now());
                     let act = match step { crate::keyscript::Step::Key(k) => app.handle(k), crate::keyscript::Step::Play(s) => app.open_player(&s), crate::keyscript::Step::Wait(_) => Action::None };
-                    match act {
-                        Action::Redraw => dirty = true,
-                        Action::Play(slug) => { if let Some(s) = session.take() { s.stop(); } session = Some(start_session(&tune, &slug, now_ms(), &gate)); dirty = true; }
-                        Action::Stop => { if let Some(s) = session.take() { log(&format!("stop {}", s.slug)); s.stop(); } resume_slug = None; dirty = true; }
-                        Action::Exit => { log("exit"); break 'main; }
-                        Action::None => {}
-                    }
+                    if apply_action(act, &mut session, &mut app, &tune, &gate, &mut resume_slug, &mut dirty) { break 'main; }
                 }
             }
             if let Some(s) = &session {

@@ -16,9 +16,11 @@ pub struct Shared {
     pub label: String,
     pub title: String,
     pub stats: Option<Arc<Mutex<Stats>>>,
+    /// Past stream controls (pause, seek, position); None for live.
+    pub vod: Option<Arc<hls::VodCtl>>,
 }
 
-pub type SinkFactory = Box<dyn FnOnce(Format) -> Box<dyn Sink> + Send>;
+pub type SinkFactory = Box<dyn FnMut(Format) -> Box<dyn Sink> + Send>;
 
 pub struct Session {
     #[cfg_attr(not(feature = "tv"), allow(dead_code))]
@@ -63,20 +65,32 @@ impl Drop for Session {
     }
 }
 
-fn run(tune: Tune, t0_ms: u64, stop: Arc<AtomicBool>, shared: Arc<Mutex<Shared>>, make_sink: SinkFactory) {
+fn run(mut tune: Tune, t0_ms: u64, stop: Arc<AtomicBool>, shared: Arc<Mutex<Shared>>, mut make_sink: SinkFactory) {
+  loop {
+    if run_once(&mut tune, t0_ms, &stop, &shared, &mut make_sink) { continue; }
+    break;
+  }
+}
+
+/// One playback. Returns true when a VOD seek asked for a reload at another position.
+fn run_once(tune: &mut Tune, t0_ms: u64, stop: &Arc<AtomicBool>, shared: &Arc<Mutex<Shared>>, make_sink: &mut SinkFactory) -> bool {
+    let stop = stop.clone();
+    let shared = shared.clone();
     let marks = Arc::new(Mutex::new(vec![("session start".to_string(), now_ms())]));
     // 1. the decoder load starts now, in parallel with the network
     let mut sink = make_sink(guess_format(&tune));
     // 2. network: daemon lookup, master playlist, fetch + demux threads
     let mut m = vec![];
     let opened = player::open(&tune, stop.clone(), &mut m);
+    // a seek restarts the decoder at the new position: the sink is dropped (unloaded) and loaded again
+    let mut reseek = false;
     marks.lock().unwrap().extend(m);
     let (p, o) = match opened {
         Ok(x) => x,
         Err(e) => {
             log(&format!("open failed: {e}"));
             shared.lock().unwrap().phase = Phase::Failed(friendly(&tune.slug, &e));
-            return;
+            return false;
         }
     };
     {
@@ -103,8 +117,26 @@ fn run(tune: Tune, t0_ms: u64, stop: Arc<AtomicBool>, shared: Arc<Mutex<Shared>>
             }
         });
     }
+    shared.lock().unwrap().vod = p.vod.clone();
     let r = player::pace(&p, &mut *sink, &tune, &marks);
+    if let (Some(t), Some(c)) = (tune.vod.as_mut(), p.vod.as_ref()) {
+        let pend = c.seek_seg.swap(usize::MAX, Ordering::Relaxed);
+        if pend != usize::MAX && !stop.load(Ordering::Relaxed) {
+            let starts = c.starts.lock().unwrap().clone();
+            t.start_ms = starts.get(pend).copied().unwrap_or(t.start_ms);
+            reseek = true;
+            log(&format!("seek: reloading the decoder at {:.0} s", t.start_ms as f64 / 1000.0));
+        }
+    }
     let ended_by_stream = !stop.load(Ordering::Relaxed);
+    if reseek {
+        // stop only this playback's threads; the session itself goes on at the new position
+        p.stop.store(true, Ordering::Relaxed);
+        drop(sink); // unload the decoder now
+        drop(p);
+        shared.lock().unwrap().phase = Phase::Starting;
+        return true;
+    }
     stop.store(true, Ordering::Relaxed);
     p.stop.store(true, Ordering::Relaxed);
     drop(sink); // unload the decoder now
@@ -120,6 +152,7 @@ fn run(tune: Tune, t0_ms: u64, stop: Arc<AtomicBool>, shared: Arc<Mutex<Shared>>
         Ok(()) if ended_by_stream => Phase::Ended,
         Ok(()) => Phase::Ended,
     };
+    false
 }
 
 fn friendly(slug: &str, e: &str) -> String {

@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// dims: picture size from the SPS, on keyframes that carry one.
-pub struct VFrame { pub pts: i64, pub key: bool, pub dims: Option<(i32, i32)>, pub data: Vec<u8> }
-pub struct AFrame { pub pts: i64, pub pcm: Vec<i16> }
+pub struct VFrame { pub gen: usize, pub pts: i64, pub key: bool, pub dims: Option<(i32, i32)>, pub data: Vec<u8> }
+pub struct AFrame { pub gen: usize, pub pts: i64, pub pcm: Vec<i16> }
 
 /// What the decoder is loaded for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,6 +61,8 @@ pub struct Stats {
 pub struct Pipeline {
     pub rx_v: Receiver<VFrame>,
     pub rx_a: Receiver<AFrame>,
+    /// Past stream being played (pause, position, seeks); None for live.
+    pub vod: Option<Arc<hls::VodCtl>>,
     pub net: Arc<Mutex<NetStats>>,
     pub stats: Arc<Mutex<Stats>>,
     pub stop: Arc<AtomicBool>,
@@ -71,8 +73,19 @@ pub struct Pipeline {
 pub struct Opened { pub variant: hls::Variant, pub title: String }
 
 /// Resolve the stream, open the playlist and start the fetch + demux threads.
-pub fn open(tune: &Tune, stop: Arc<AtomicBool>, marks: &mut Vec<(String, u64)>) -> Result<(Pipeline, Opened), String> {
-    let (pb, title) = if let Some(u) = &tune.url {
+pub fn open(tune: &Tune, session_stop: Arc<AtomicBool>, marks: &mut Vec<(String, u64)>) -> Result<(Pipeline, Opened), String> {
+    let stop = session_stop.clone();
+    let vod_ctl = tune.vod.as_ref().map(|_| Arc::new(hls::VodCtl::default()));
+    // this playback's own stop flag: a VOD seek ends these threads without ending the session
+    let stop = if vod_ctl.is_some() { Arc::new(AtomicBool::new(false)) } else { stop };
+    if vod_ctl.is_some() {
+        let (a, b) = (stop.clone(), session_stop.clone());
+        std::thread::spawn(move || { while !a.load(Ordering::Relaxed) { if b.load(Ordering::Relaxed) { a.store(true, Ordering::Relaxed); return; } std::thread::sleep(std::time::Duration::from_millis(50)); } });
+    }
+    let (pb, title) = if let Some(t) = &tune.vod {
+        let u = hls::vod_recording_url(&hls::agent(), t)?;
+        (u, String::new())
+    } else if let Some(u) = &tune.url {
         (u.clone(), String::new())
     } else {
         let (u, live, title) = hls::daemon_channel(&tune.daemon, &tune.slug)?;
@@ -94,24 +107,38 @@ pub fn open(tune: &Tune, stop: Arc<AtomicBool>, marks: &mut Vec<(String, u64)>) 
     let (tx_v, rx_v) = sync_channel::<VFrame>(tune.vqueue);
     let (tx_a, rx_a) = sync_channel::<AFrame>(tune.vqueue);
     let newest_v = Arc::new(AtomicI64::new(i64::MIN));
-    {
+    if let (Some(t), Some(ctl)) = (&tune.vod, &vod_ctl) {
+        let (url, stop, net, ctl, start) = (v.url.clone(), stop.clone(), net.clone(), ctl.clone(), t.start_ms);
+        std::thread::Builder::new().name("fetch".into()).spawn(move || hls::run_vod_fetch(agent, url, start, tx_seg, stop, net, ctl)).map_err(|e| e.to_string())?;
+    } else {
         let (url, stop, net, back) = (v.url.clone(), stop.clone(), net.clone(), tune.start_back);
         std::thread::Builder::new().name("fetch".into()).spawn(move || hls::run_fetch(agent, url, back, tx_seg, stop, net)).map_err(|e| e.to_string())?;
     }
     {
-        let (stats, newest) = (stats.clone(), newest_v.clone());
-        std::thread::Builder::new().name("demux".into()).spawn(move || demux_loop(rx_seg, tx_v, tx_a, stats, newest)).map_err(|e| e.to_string())?;
+        let (stats, newest, ctl) = (stats.clone(), newest_v.clone(), vod_ctl.clone());
+        std::thread::Builder::new().name("demux".into()).spawn(move || demux_loop(rx_seg, tx_v, tx_a, stats, newest, ctl)).map_err(|e| e.to_string())?;
     }
-    Ok((Pipeline { rx_v, rx_a, net, stats, stop, newest_v }, Opened { variant: v, title }))
+    Ok((Pipeline { rx_v, rx_a, net, stats, stop, newest_v, vod: vod_ctl }, Opened { variant: v, title }))
 }
 
-fn demux_loop(rx: Receiver<Seg>, tx_v: std::sync::mpsc::SyncSender<VFrame>, tx_a: std::sync::mpsc::SyncSender<AFrame>, stats: Arc<Mutex<Stats>>, newest: Arc<AtomicI64>) {
+fn demux_loop(rx: Receiver<Seg>, tx_v: std::sync::mpsc::SyncSender<VFrame>, tx_a: std::sync::mpsc::SyncSender<AFrame>, stats: Arc<Mutex<Stats>>, newest: Arc<AtomicI64>, vod: Option<Arc<hls::VodCtl>>) {
     let mut d = Demux::default();
     let mut aac = Aac::new();
     let mut adj: i64 = 0; // discontinuity adjustment, 90 kHz
     let mut last_v: Option<i64> = None;
     let mut first_seg = true;
+    let mut seen_gen = vod.as_ref().map(|c| c.gen.load(Ordering::Relaxed)).unwrap_or(0);
     while let Ok(seg) = rx.recv() {
+        let seg_gen = seg.gen;
+        if vod.is_some() && seg.gen != seen_gen {
+            // a seek: start a fresh timeline from the new segment
+            log(&format!("demux: new position (generation {})", seg.gen));
+            seen_gen = seg.gen;
+            d = Demux::default();
+            aac = Aac::new();
+            adj = 0; last_v = None; first_seg = true;
+            newest.store(i64::MIN, Ordering::Relaxed);
+        }
         let mut out = vec![];
         d.push(&seg.data, &mut out);
         d.flush(&mut out);
@@ -134,13 +161,13 @@ fn demux_loop(rx: Receiver<Seg>, tx_v: std::sync::mpsc::SyncSender<VFrame>, tx_a
                     let p = pts + adj;
                     last_v = Some(p);
                     let dims = if key { crate::h264::sps_dims(&data) } else { None };
-                    vv.push(VFrame { pts: p, key, dims, data });
+                    vv.push(VFrame { gen: seg_gen, pts: p, key, dims, data });
                 }
                 Es::Audio { pts, data } => {
                     let base = pts + adj;
                     aac.decode_pes(&data, |k, pcm, rate| {
                         let rate = rate.max(1) as i64;
-                        aa.push(AFrame { pts: base + (k as i64) * 1024 * 90_000 / rate, pcm: pcm.to_vec() });
+                        aa.push(AFrame { gen: seg_gen, pts: base + (k as i64) * 1024 * 90_000 / rate, pcm: pcm.to_vec() });
                     });
                 }
             }
@@ -184,7 +211,29 @@ pub fn pace(p: &Pipeline, sink: &mut dyn Sink, tune: &Tune, marks: &Arc<Mutex<Ve
     let (vw, vh) = { let s = p.stats.lock().unwrap(); (s.width, s.height) };
     let mut cur = Format { w: if vw > 0 { vw } else { 1920 }, h: if vh > 0 { vh } else { 1080 }, rate: 0 };
     let mut pending_logged = false;
+    let mut seen_gen = 0usize;
+    let mut was_paused = false;
     while !p.stop.load(Ordering::Relaxed) {
+        if let Some(c) = &p.vod {
+            // pause: stop feeding and freeze the clock (NDL plays out what it already has, then holds)
+            if c.paused.load(Ordering::Relaxed) {
+                was_paused = true;
+                std::thread::sleep(Duration::from_millis(20));
+                last = Instant::now();
+                continue;
+            }
+            if was_paused { was_paused = false; last = Instant::now(); }
+            let g = c.gen.load(Ordering::Relaxed);
+            if g != seen_gen {
+                // a seek: leave the pacer so the session can reload the decoder at the new position
+                log(&format!("seek requested (generation {g}): reloading"));
+                return Ok(());
+            }
+            if base.is_some() {
+                let b0 = c.base_ms.load(Ordering::Relaxed);
+                c.pos_ms.store(b0 + clock.max(0.0) as u64, Ordering::Relaxed);
+            }
+        }
         if pv.is_none() && !v_done { match p.rx_v.try_recv() { Ok(f) => pv = Some(f), Err(TryRecvError::Disconnected) => v_done = true, Err(_) => {} } }
         if pa.is_none() && !a_done { match p.rx_a.try_recv() { Ok(f) => pa = Some(f), Err(TryRecvError::Disconnected) => a_done = true, Err(_) => {} } }
         if v_done && pv.is_none() { log("stream ended"); break; }
@@ -398,11 +447,11 @@ mod tests {
         for i in 0..60i64 {
             let key = i == 0 || i == 30;
             let dims = if i == 0 { Some((1920, 1080)) } else if i == 30 { Some((1280, 720)) } else { None };
-            tx_v.send(VFrame { pts: base + i * 1500, key, dims, data: vec![] }).unwrap();
+            tx_v.send(VFrame { gen: 0, pts: base + i * 1500, key, dims, data: vec![] }).unwrap();
         }
         drop(tx_v);
         drop(_tx_a);
-        let p = Pipeline { rx_v, rx_a, net: Default::default(), stats: Arc::new(Mutex::new(Stats { width: 1920, height: 1080, rate: 44100, ..Default::default() })),
+        let p = Pipeline { vod: None, rx_v, rx_a, net: Default::default(), stats: Arc::new(Mutex::new(Stats { width: 1920, height: 1080, rate: 44100, ..Default::default() })),
             stop: Arc::new(AtomicBool::new(false)), newest_v: Arc::new(AtomicI64::new(i64::MIN)) };
         let mut m = Mock { pending_until: Instant::now() + Duration::from_millis(150), loaded: Format { w: 1920, h: 1080, rate: 44100 }, ensures: vec![], video: vec![], cur_h: 1080 };
         let t = Instant::now();
@@ -431,8 +480,8 @@ mod tests {
         }
         let (tx_v, rx_v) = sync_channel(4);
         let (_tx_a, rx_a) = sync_channel::<AFrame>(1);
-        tx_v.send(VFrame { pts: 0, key: true, dims: None, data: vec![] }).unwrap();
-        let p = Pipeline { rx_v, rx_a, net: Default::default(), stats: Default::default(), stop: Arc::new(AtomicBool::new(false)), newest_v: Arc::new(AtomicI64::new(i64::MIN)) };
+        tx_v.send(VFrame { gen: 0, pts: 0, key: true, dims: None, data: vec![] }).unwrap();
+        let p = Pipeline { vod: None, rx_v, rx_a, net: Default::default(), stats: Default::default(), stop: Arc::new(AtomicBool::new(false)), newest_v: Arc::new(AtomicI64::new(i64::MIN)) };
         assert_eq!(pace(&p, &mut Bad, &Tune::default(), &Arc::new(Mutex::new(vec![]))), Err("no decoder".into()));
     }
 }

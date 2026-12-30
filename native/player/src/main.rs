@@ -64,6 +64,8 @@ pub struct Tune {
     pub preload: bool,
     /// Headless only: simulated decoder load time.
     pub sim_load_ms: u64,
+    /// Play a past stream instead of the live channel.
+    pub vod: Option<crate::hls::VodTarget>,
     /// On-TV test aid: scripted remote keys (see keyscript.rs).
     pub keys: Option<String>,
 }
@@ -71,7 +73,7 @@ pub struct Tune {
 impl Default for Tune {
     fn default() -> Self {
         Tune { slug: String::new(), url: None, daemon: "127.0.0.1:8787".into(), height: 1080, start_back: 2, vlead_ms: 0.0, alead_ms: 250.0,
-            vclock_audio: true, runsecs: 0.0, headless: false, vqueue: 480, log_path: None, preload: true, sim_load_ms: 1800, keys: None }
+            vclock_audio: true, runsecs: 0.0, headless: false, vqueue: 480, log_path: None, preload: true, sim_load_ms: 1800, keys: None, vod: None }
     }
 }
 
@@ -91,6 +93,11 @@ impl Tune {
             "keys" => self.keys = Some(v.to_string()),
             "preload" => self.preload = !matches!(v, "0" | "false" | "no"),
             "sim_load_ms" => self.sim_load_ms = v.parse().unwrap_or(self.sim_load_ms),
+            // headless tests: "<channelId>:<uuid>[:<start seconds>]"
+            "vod" => {
+                let p: Vec<&str> = v.split(':').collect();
+                if p.len() >= 2 { self.vod = Some(crate::hls::VodTarget { channel_id: p[0].parse().unwrap_or(0), uuid: p[1].to_string(), start_ms: p.get(2).and_then(|x| x.parse::<u64>().ok()).unwrap_or(0) * 1000 }); }
+            }
             _ => {}
         }
     }

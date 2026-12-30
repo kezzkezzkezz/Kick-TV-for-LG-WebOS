@@ -153,7 +153,144 @@ pub fn json_str(j: &str, key: &str) -> Option<String> {
     None
 }
 
-pub struct Seg { pub seq: u64, pub data: Vec<u8>, pub discont: bool, pub dl_ms: u64 }
+/// A past stream to play: Kick channel id + video uuid, and where to start (ms).
+#[derive(Clone, Debug, PartialEq)]
+pub struct VodTarget { pub channel_id: u64, pub uuid: String, pub start_ms: u64 }
+
+/// Shared VOD playback state between the session, the fetch thread and the UI.
+pub struct VodCtl {
+    pub paused: AtomicBool,
+    /// Index of the segment to jump to (a seek inside the loaded playlist), usize::MAX = none.
+    pub jump: std::sync::atomic::AtomicUsize,
+    /// Segment a seek asked for; read by the session, which reloads the decoder there.
+    pub seek_seg: std::sync::atomic::AtomicUsize,
+    /// Generation of the fetch position: bumped on every jump so stale queued segments are dropped.
+    pub gen: std::sync::atomic::AtomicUsize,
+    pub pos_ms: std::sync::atomic::AtomicU64,
+    pub dur_ms: std::sync::atomic::AtomicU64,
+    /// Media time (ms) of the segment the current generation started at.
+    pub base_ms: std::sync::atomic::AtomicU64,
+    pub ended: AtomicBool,
+    pub starts: Mutex<Vec<u64>>,
+}
+impl Default for VodCtl {
+    fn default() -> Self {
+        VodCtl { paused: AtomicBool::new(false), jump: std::sync::atomic::AtomicUsize::new(usize::MAX), gen: std::sync::atomic::AtomicUsize::new(0), seek_seg: std::sync::atomic::AtomicUsize::new(usize::MAX),
+            pos_ms: Default::default(), dur_ms: Default::default(), base_ms: Default::default(), ended: AtomicBool::new(false), starts: Mutex::new(vec![]) }
+    }
+}
+impl VodCtl {
+    /// Ask the fetch thread to continue from the segment containing ms. Returns that segment's start.
+    pub fn seek(&self, ms: u64) -> Option<u64> {
+        let starts = self.starts.lock().unwrap();
+        if starts.is_empty() { return None; }
+        let dur = self.dur_ms.load(Ordering::Relaxed);
+        let ms = if dur > 0 { ms.min(dur.saturating_sub(1000)) } else { ms };
+        let i = starts.iter().rposition(|s| *s <= ms).unwrap_or(0);
+        let base = starts[i];
+        self.gen.fetch_add(1, Ordering::Relaxed);
+        self.base_ms.store(base, Ordering::Relaxed);
+        self.pos_ms.store(base, Ordering::Relaxed);
+        self.jump.store(i, Ordering::Relaxed);
+        self.seek_seg.store(i, Ordering::Relaxed);
+        Some(base)
+    }
+}
+
+/// Look up the HLS master of a past stream: web.kick.com/api/v1/channels/<id>/videos/<uuid> -> recording_url.
+/// (kick.com/api/v2/channels/<slug>/videos no longer fills "source".)
+pub fn vod_recording_url(agent: &ureq::Agent, t: &VodTarget) -> Result<String, String> {
+    if t.channel_id == 0 || t.uuid.is_empty() || !t.uuid.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') { return Err("bad video id".into()); }
+    let url = format!("https://web.kick.com/api/v1/channels/{}/videos/{}", t.channel_id, t.uuid);
+    let body = get(agent, &url, 1 << 20).map_err(|e| if e.contains("404") { "This past stream is no longer on Kick.".to_string() } else { e })?;
+    kick_ui::vod::recording_url(&String::from_utf8_lossy(&body))
+}
+
+/// Index of the segment containing ms, and that segment's start (ms).
+pub fn segment_at(segs: &[MediaSeg], ms: u64) -> (usize, u64) {
+    let mut t = 0f64;
+    for (i, s) in segs.iter().enumerate() {
+        let end = t + s.dur as f64 * 1000.0;
+        if (ms as f64) < end { return (i, t.round() as u64); }
+        t = end;
+    }
+    let last = segs.len().saturating_sub(1);
+    let start: f64 = segs.iter().take(last).map(|s| s.dur as f64 * 1000.0).sum();
+    (last, start.round() as u64)
+}
+
+pub fn total_ms(segs: &[MediaSeg]) -> u64 { (segs.iter().map(|s| s.dur as f64).sum::<f64>() * 1000.0).round() as u64 }
+
+fn starts_of(segs: &[MediaSeg]) -> Vec<u64> {
+    let mut t = 0f64; let mut v = vec![];
+    for s in segs { v.push(t.round() as u64); t += s.dur as f64 * 1000.0; }
+    v
+}
+
+/// VOD fetch: the playlist is complete (ENDLIST), so load it once and download segments in order from the
+/// start segment, following jumps (seeks) requested through ctl.
+pub fn run_vod_fetch(agent: ureq::Agent, media_url: String, start_ms: u64, tx: SyncSender<Seg>, stop: Arc<AtomicBool>, stats: Arc<Mutex<NetStats>>, ctl: Arc<VodCtl>) {
+    let mut m = None;
+    for attempt in 0..5 {
+        if stop.load(Ordering::Relaxed) { return; }
+        match get(&agent, &media_url, 8 << 20) {
+            Ok(b) => { m = Some(parse_media(&media_url, &String::from_utf8_lossy(&b))); break; }
+            Err(e) => { stats.lock().unwrap().errors += 1; log(&format!("vod playlist error ({attempt}): {e}")); std::thread::sleep(Duration::from_millis(800)); }
+        }
+    }
+    let Some(m) = m else { log("vod playlist failing, giving up"); return };
+    if m.segs.is_empty() { log("vod playlist has no segments"); return; }
+    ctl.dur_ms.store(total_ms(&m.segs), Ordering::Relaxed);
+    *ctl.starts.lock().unwrap() = starts_of(&m.segs);
+    let (mut i, base) = segment_at(&m.segs, start_ms);
+    ctl.base_ms.store(base, Ordering::Relaxed);
+    ctl.pos_ms.store(base, Ordering::Relaxed);
+    log(&format!("vod playlist: {} segs, {:.0} s, endlist {}, starting at segment {} ({:.0} s)", m.segs.len(), total_ms(&m.segs) as f64 / 1000.0, m.ended, i, base as f64 / 1000.0));
+    let mut fails = 0;
+    while !stop.load(Ordering::Relaxed) {
+        let j = ctl.jump.swap(usize::MAX, Ordering::Relaxed);
+        if j != usize::MAX { i = j.min(m.segs.len() - 1); ctl.ended.store(false, Ordering::Relaxed); log(&format!("vod seek: continuing at segment {i}")); }
+        if i >= m.segs.len() {
+            ctl.ended.store(true, Ordering::Relaxed);
+            std::thread::sleep(Duration::from_millis(100));
+            // stay alive so a seek back after the end still works
+            continue;
+        }
+        let sg = &m.segs[i];
+        let gen = ctl.gen.load(Ordering::Relaxed);
+        let ts = Instant::now();
+        match get(&agent, &sg.url, 64 << 20) {
+            Ok(data) => {
+                fails = 0;
+                let dl_ms = ts.elapsed().as_millis() as u64;
+                { let mut s = stats.lock().unwrap(); s.segs += 1; s.bytes += data.len() as u64; s.dl_ms += dl_ms; s.last_seq = sg.seq; }
+                if ctl.gen.load(Ordering::Relaxed) != gen { continue; } // seeked while downloading
+                // a full queue while paused must not hide a later seek: retry, watching for jumps
+                let mut seg = Some(Seg { seq: sg.seq, data, discont: sg.discont, dl_ms, gen });
+                let mut jumped = false;
+                while let Some(x) = seg.take() {
+                    if stop.load(Ordering::Relaxed) { return; }
+                    if ctl.gen.load(Ordering::Relaxed) != gen { jumped = true; break; }
+                    match tx.try_send(x) {
+                        Ok(()) => {}
+                        Err(std::sync::mpsc::TrySendError::Full(x)) => { seg = Some(x); std::thread::sleep(Duration::from_millis(50)); }
+                        Err(_) => return,
+                    }
+                }
+                if !jumped { i += 1; }
+            }
+            Err(e) => {
+                fails += 1;
+                stats.lock().unwrap().errors += 1;
+                log(&format!("vod segment {} error ({fails}): {e}", sg.seq));
+                if fails > 10 { log("vod segment failing, giving up"); return; }
+                std::thread::sleep(Duration::from_millis(700));
+            }
+        }
+    }
+}
+
+pub struct Seg { pub seq: u64, pub data: Vec<u8>, pub discont: bool, pub dl_ms: u64, pub gen: usize }
 
 #[derive(Default, Clone)]
 pub struct NetStats { pub reloads: u64, pub segs: u64, pub bytes: u64, pub dl_ms: u64, pub seq_gaps: u64, pub errors: u64, pub stale_reloads: u64, pub last_seq: u64, pub edge_seq: u64 }
@@ -221,7 +358,7 @@ pub fn run_fetch(agent: ureq::Agent, media_url: String, start_back: usize, tx: S
                         let mut s = stats.lock().unwrap();
                         s.segs += 1; s.bytes += data.len() as u64; s.dl_ms += dl_ms; s.last_seq = sg.seq;
                     }
-                    if tx.send(Seg { seq: sg.seq, data, discont: sg.discont || sg.seq > n, dl_ms }).is_err() { return; }
+                    if tx.send(Seg { seq: sg.seq, data, discont: sg.discont || sg.seq > n, dl_ms, gen: 0 }).is_err() { return; }
                     new += 1;
                     next = Some(sg.seq + 1);
                 }
@@ -265,6 +402,30 @@ mod tests {
         assert_eq!((m.segs[1].seq, m.segs[1].discont, m.segs[0].discont), (17079, true, false));
         assert_eq!(m.target, 6.0);
     }
+    #[test]
+    fn real_vod_playlist_is_complete_and_seekable() {
+        let t = include_str!("../fixtures/vod-720p60-xqc.m3u8");
+        let m = parse_media("https://stream.kick.com/x/720p60/playlist.m3u8", t);
+        assert!(m.ended, "VOD playlist has ENDLIST");
+        assert!(m.segs.len() > 3000);
+        assert_eq!(m.segs[1].url, "https://stream.kick.com/x/720p60/1.ts");
+        let total = total_ms(&m.segs);
+        assert!((total as i64 - 37_665_000).abs() < 5_000, "total {total}");
+        assert_eq!(segment_at(&m.segs, 0), (0, 0));
+        let (i, base) = segment_at(&m.segs, 1_800_000);
+        assert!(i > 0 && base <= 1_800_000 && 1_800_000 - base < 12_000);
+        assert_eq!(segment_at(&m.segs, total + 10_000).0, m.segs.len() - 1);
+        let c = VodCtl::default();
+        assert_eq!(c.seek(5_000), None, "no playlist yet");
+        *c.starts.lock().unwrap() = starts_of(&m.segs);
+        c.dur_ms.store(total, Ordering::Relaxed);
+        let b = c.seek(1_800_000).unwrap();
+        assert_eq!(c.seek_seg.load(Ordering::Relaxed), i);
+        assert_eq!(b, base);
+        c.seek(total + 60_000);
+        assert!(c.seek_seg.load(Ordering::Relaxed) >= m.segs.len() - 2, "seek past the end clamps to the end");
+    }
+
     #[test]
     fn json() {
         let j = r#"{"ok":true,"title":"caf\u00e9 \"x\"","playbackUrl":"https:\/\/h\/a.m3u8?token=x"}"#;
