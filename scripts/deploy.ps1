@@ -1,3 +1,4 @@
+# Legacy old web Kick app (com.tvcontrol.kick). Current app: native/ (com.tvcontrol.nativeplayer). Use this script only to reinstall the old app for a rollback.
 # Build com.tvcontrol.kick (app + service) and install it on the LG TV.
 # powershell -ExecutionPolicy Bypass -File C:\Users\Kezza\lgtv\kick-app\deploy.ps1
 $ErrorActionPreference = "Stop"

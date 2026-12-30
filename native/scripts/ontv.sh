@@ -3,7 +3,7 @@
 #   1. records the foreground app and the channel being watched (daemon "playing" slug)
 #   2. arms a watchdog that restores the TV even if this shell dies
 #   3. runs one short test with the native app (always with a runsecs safety net)
-#   4. puts the TV back (relaunch com.tvcontrol.kick with {"play": slug}, or relaunch the previous app)
+#   4. puts the TV back (relaunch Kick (com.tvcontrol.nativeplayer) with {"slug": slug}, or relaunch the previous app)
 # Usage: ontv.sh record | install <ipk> | nav | start <pairs> | fmt | susp | back | run <name> <maxsecs> <params-json> | upload <name> | restore | remove
 APP=com.tvcontrol.nativeplayer
 DIR=/media/developer/apps/usr/palm/applications/$APP
@@ -17,32 +17,35 @@ launch() { $LS luna://com.webos.applicationManager/launch "$1" >/dev/null 2>&1; 
 
 # The app to return to must never be the native test app, an HDMI input or nothing: a record taken while a burst
 # was still on screen (or after a timed-out relaunch) once left the TV stranded on the native app. Such values fall
-# back to the last good record, else to com.tvcontrol.kick playing the daemon's current slug.
-sane_fg() { case "$1" in ""|$APP|com.webos.app.hdmi*|com.webos.app.livetv|com.webos.app.inputcommon) return 1 ;; esac; return 0; }
+# back to the last good record, else to Kick (com.tvcontrol.nativeplayer) playing the daemon's current slug.
+sane_fg() { case "$1" in ""|$APP|com.tvcontrol.kick|com.webos.app.hdmi*|com.webos.app.livetv|com.webos.app.inputcommon) return 1 ;; esac; return 0; }
 record() {
   FG=$(fg); SLUG=$(cur_slug); GFG=; GSLUG=
   [ -f $B/good.env ] && { GFG=$(sed -n 's/^FG=//p' $B/good.env); GSLUG=$(sed -n 's/^SLUG=//p' $B/good.env); }
+  [ "$GFG" = com.tvcontrol.kick ] && GFG=$APP
   if ! sane_fg "$FG"; then
     echo "record: foreground '$FG' is not a safe place to return to"
-    if sane_fg "$GFG"; then FG=$GFG; else FG=com.tvcontrol.kick; fi
+    if sane_fg "$GFG"; then FG=$GFG; else FG=$APP; fi
   fi
-  [ -z "$SLUG" ] && [ "$FG" = com.tvcontrol.kick ] && SLUG=$GSLUG
+  [ -z "$SLUG" ] && [ "$FG" = "$APP" ] && SLUG=$GSLUG
   printf 'FG=%s\nSLUG=%s\nAT=%s\n' "$FG" "$SLUG" "$(date +%T)" > $B/state.env
   cp $B/state.env $B/good.env
   echo "recorded: fg=$FG watching=$SLUG at $(date +%T)"
 }
+launch_kick() {
+  if [ -n "$SLUG" ]; then launch "{\"id\":\"$APP\",\"params\":{\"slug\":\"$SLUG\"}}"; else launch "{\"id\":\"$APP\"}"; fi
+}
 restore() {
   . $B/state.env
   killall kickplayer 2>/dev/null
-  if ! sane_fg "$FG"; then FG=com.tvcontrol.kick; [ -z "$SLUG" ] && [ -f $B/good.env ] && SLUG=$(sed -n 's/^SLUG=//p' $B/good.env); fi
-  case "$FG" in
-    com.tvcontrol.kick) if [ -n "$SLUG" ]; then launch "{\"id\":\"com.tvcontrol.kick\",\"params\":{\"play\":\"$SLUG\"}}"; else launch '{"id":"com.tvcontrol.kick"}'; fi ;;
-    *) launch "{\"id\":\"$FG\"}" ;;
-  esac
+  [ "$FG" = com.tvcontrol.kick ] && FG=$APP
+  if [ "$FG" != "$APP" ] && ! sane_fg "$FG"; then FG=$APP; [ -z "$SLUG" ] && [ -f $B/good.env ] && SLUG=$(sed -n 's/^SLUG=//p' $B/good.env); fi
+  if [ "$FG" = "$APP" ]; then launch_kick; else launch "{\"id\":\"$FG\"}"; fi
   sleep 3
-  if [ "$(fg)" = "$APP" ] || [ -z "$(fg)" ]; then # first launch did not take: kill the app and try once more
+  NOW=$(fg)
+  if [ -z "$NOW" ] || { [ "$NOW" = "$APP" ] && [ "$FG" != "$APP" ]; } || { [ "$FG" = "$APP" ] && [ "$NOW" != "$APP" ]; }; then # first launch did not take: kill the app and try once more
     killall kickplayer 2>/dev/null; sleep 2
-    if [ -n "$SLUG" ]; then launch "{\"id\":\"com.tvcontrol.kick\",\"params\":{\"play\":\"$SLUG\"}}"; else launch '{"id":"com.tvcontrol.kick"}'; fi
+    launch_kick
     sleep 3
   fi
   echo "restored: fg now $(fg) (was $FG, slug $SLUG)"

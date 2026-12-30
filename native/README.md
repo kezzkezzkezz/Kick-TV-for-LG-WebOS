@@ -1,3 +1,6 @@
+Since 0.7.1 this is the main **Kick** app on the TV (`com.tvcontrol.nativeplayer`), using the Kick icon. It replaces the old web app.
+The build copies `player/webos/icon.png` and `player/webos/largeIcon.png` into the package; PNGs are git-ignored, so place the 80x80 and 130x130 Kick icons there before building.
+
 # Kick TV native app (milestone N5: account, sign-in QR and chat send, on N2 real data and the N3 player, v0.6.0)
 
 The native Rust Kick app for rooted LG webOS 5 TVs. It has no JS, Python or Node. Version 0.4.0 adds the app shell and UI kit (N1) on top of the N3 player, plus player hardening:
@@ -119,7 +122,7 @@ The ARM `uishot` ran from `/tmp` over the root shell while the TV was playing Ki
 
 ## On-TV bursts (`scripts/ontv.sh`)
 
-`scripts/ontv.sh` runs the plan below as short bursts. Each burst records the foreground app and the channel being watched (the daemon's `playing.slug`), arms a watchdog that restores the TV even if the shell dies, runs one test with a `runsecs` safety net, then relaunches `com.tvcontrol.kick` with `{"play": "<slug>"}` (or the previous app).
+`scripts/ontv.sh` runs the plan below as short bursts. Each burst records the foreground app and the channel being watched (the daemon's `playing.slug`), arms a watchdog that restores the TV even if the shell dies, runs one test with a `runsecs` safety net, then relaunches Kick, `com.tvcontrol.nativeplayer`, with `{"slug": "<slug>"}` (or the previous app).
 
 - **Launch params for tests:** `keys` (scripted remote keys, e.g. `wait1000,down,ok,back`, `play:<slug>`), `url_file` (HLS URL read from a file, for the simulator), `preload`, `runsecs`.
 - **Subcommands:** `record`, `install <ipk-path>`, `nav`, `start <pairs>`, `fmt` (simulator: 1080p then 720p, rate-guess check), `susp` (Home while playing, then relaunch), `back`, `restore`, `remove`.
@@ -131,7 +134,7 @@ The ARM `uishot` ran from `/tmp` over the root shell while the TV was playing Ki
 Before starting:
 
 - Record the foreground app and input: `luna-send -n 1 -f luna://com.webos.applicationManager/getForegroundAppInfo '{}'`.
-- Note that `com.tvcontrol.kick` and `kick-daemon` are healthy.
+- Note that `com.tvcontrol.nativeplayer` (Kick) is installed and `kick-daemon` is healthy.
 - Install the 0.4.0 IPK with `dev/install` as in N3.
 
 1. **UI bench, offscreen, no screen change.** Copy the ARM `uishot` to `/tmp`, then run `KICK_FONTS=/usr/share/fonts /tmp/uishot --bench 10` and `/tmp/uishot /tmp/shots`.

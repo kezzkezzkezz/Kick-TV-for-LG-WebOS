@@ -1,0 +1,62 @@
+--- a/index.html
++++ b/index.html
+@@ -831,7 +831,7 @@
+       { id: "io.strem.tv", name: "Stremio", tag: "Your media library", art: "art-stremio", icon: "icons/io.strem.tv.png", tile: "icons/io.strem.tv.tile.png", bg: "#100F1F" },
+       { id: "youtube.leanback.kids.v4", name: "YouTube Kids", tag: "A safer space to explore", art: "art-kids", icon: "icons/youtube.leanback.kids.v4.png", tile: "icons/youtube.leanback.kids.v4.tile.png", bg: "#FFFFFF" },
+       { id: "twitch.adamffdev.v1", name: "Twitch", tag: "Live streams and gaming", art: "art-twitch", icon: "icons/twitch.adamffdev.v1.png", tile: "icons/twitch.adamffdev.v1.tile.png", bg: "#9146FF" },
+-      { id: "com.tvcontrol.kick", name: "Kick", tag: "Live streams and creators", art: "art-kick", icon: "icons/com.tvcontrol.kick.png", tile: "icons/com.tvcontrol.kick.tile.png", bg: "#0B0E0F" }
++      { id: "com.tvcontrol.nativeplayer", name: "Kick", tag: "Live streams and creators", art: "art-kick", icon: "icons/com.tvcontrol.kick.png", tile: "icons/com.tvcontrol.kick.tile.png", bg: "#0B0E0F" }
+     ];
+ 
+     var LIVE_TV = { id: "com.webos.app.livetv", name: "Live TV", tag: "Watch live channels", art: "art-livetv", icon: "icons/com.webos.app.livetv.png", tile: "icons/com.webos.app.livetv.tile.png", bg: "#6A7C73" };
+@@ -1131,18 +1131,43 @@
+       } catch (e) {}
+     }
+ 
+-    // v1.7.4: the Kick tile now opens com.tvcontrol.kick, in the same bar slot as the old com.barisahmet.kicktv tile.
++    // The Kick tile opens the native Kick app, in the same position as the removed web Kick app.
+     function migrateKickTile(store) {
+       try {
+-        if (localStorage.getItem("tvc.kickMigrated") === "1") return;
+-        var i = store.bar.indexOf("com.barisahmet.kicktv");
+-        if (i !== -1 && store.bar.indexOf("com.tvcontrol.kick") === -1) store.bar[i] = "com.tvcontrol.kick";
++        var changed = false, lists = ["bar", "known"], l, i, list, id;
++        var classic = localStorage.getItem("tvc.kickMigrated") !== "1";
+         store.known = store.known || [];
+-        if (store.known.indexOf("com.tvcontrol.kick") === -1) store.known.push("com.tvcontrol.kick");
+-        localStorage.setItem(STORE_KEY, JSON.stringify(store));
+-        localStorage.setItem("tvc.kickMigrated", "1");
++        for (l = 0; l < lists.length; l++) {
++          list = store[lists[l]];
++          for (i = 0; i < list.length; i++) {
++            id = list[i];
++            if (id === "com.tvcontrol.kick" || (classic && lists[l] === "bar" && id === "com.barisahmet.kicktv")) {
++              if (list.indexOf("com.tvcontrol.nativeplayer") !== -1) {
++                list.splice(i, 1);
++                i--;
++              } else {
++                list[i] = "com.tvcontrol.nativeplayer";
++              }
++              changed = true;
++            }
++          }
++        }
++        if (classic) {
++          if (store.known.indexOf("com.tvcontrol.nativeplayer") === -1) {
++            store.known.push("com.tvcontrol.nativeplayer");
++            changed = true;
++          }
++          localStorage.setItem("tvc.kickMigrated", "1");
++        }
++        if (changed) localStorage.setItem(STORE_KEY, JSON.stringify(store));
+       } catch (e) {}
+     }
++
++    // Persist only the Kick entry change as soon as the home page loads.
++    (function () {
++      var stored = loadStore();
++      if (stored) migrateKickTile(stored);
++    })();
+ 
+     function reconcileLayout() {
+       var available = allAvailableIds();

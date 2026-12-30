@@ -1,6 +1,9 @@
 # Kick TV for webOS
 
-A TV-friendly, remote-control-first Kick client (`com.tvcontrol.kick`) for **rooted LG webOS 5.x** TVs.
+A TV-friendly, remote-control-first Kick client for **rooted LG webOS 5.x** TVs.
+The current app is the pure Rust native app **Kick** (`com.tvcontrol.nativeplayer`) in [`native/`](native/README.md).
+It replaces the old web app (`com.tvcontrol.kick`).
+The sections below about the web app describe that legacy client, kept for reference.
 The TV's web app runtime is Chromium 68, so all frontend code is plain **ES5** (no arrow functions,
 `let`/`const`, template literals, `fetch`, etc.).
 
@@ -12,8 +15,9 @@ It provides browse/search/categories, followed channels, HLS live playback (hls.
 
 | Folder | What it is |
 | --- | --- |
-| `app/` | The webOS web app (HTML/CSS/ES5 JS, vendored hls.js and qrcode.js). |
-| `service/` | The original Node.js webOS JS service (runs on the TV's built-in Node 8.12). Still packaged in the `.ipk` and kept as the Luna fallback. |
+| `native/` | The current native Rust Kick app (`com.tvcontrol.nativeplayer`), titled **Kick**. |
+| `app/` | Legacy: the old webOS web app (HTML/CSS/ES5 JS, vendored hls.js and qrcode.js). |
+| `service/` | Legacy: the original Node.js webOS JS service (runs on the TV's built-in Node 8.12). Still packaged in the `.ipk` and kept as the Luna fallback. |
 | `daemon/` | `kick-daemon`: a static ARMv7 Rust replacement for the Node service (same HTTP API on `8787`, plus `/rpc/*` and SSE `/events`). TV install/boot/check scripts are in `daemon/tv/`. |
 | `extension/` | "Kick TV Token Sync" Chrome/Edge MV3 extension that sends the kick.com `session_token` to the TV. |
 | `scripts/` | `pack_ipk.py` (builds the `.ipk`), `deploy.ps1` (build + install on the TV from Windows), `install.sh` (run on the TV), `tools/` (helper scripts). |
@@ -29,7 +33,9 @@ It provides browse/search/categories, followed channels, HLS live playback (hls.
 
 ## Build
 
-Package the web app + Node service:
+Build the current native app with `bash scripts/build.sh` inside `native/` (see [`native/README.md`](native/README.md)).
+
+Legacy: package the old web app + Node service (only for rollback):
 
 ```sh
 python3 scripts/pack_ipk.py      # writes scripts/com.tvcontrol.kick_<version>_all.ipk (+ .sha256)
@@ -92,7 +98,10 @@ only on the TV in its data file (`tvcontrol-kick-data.json`), which is git-ignor
 - Rust daemon Phase 0 (toolchain, TLS/Cloudflare and boot checks): done.
 - Phase 1 (core server, atomic storage, companion, CORS): done.
 - Phase 2 (Kick API client, OAuth 2.1 PKCE, follow sync, chat send, thumbnail cache): done.
-- **Phase 3 (switchover) is in progress / paused.** `app/app.js` already contains the Phase 3
+- **Current state (30 Dec 2026):** the native Kick app (`com.tvcontrol.nativeplayer`, 0.7.1 onward) is the Kick app.
+  The custom home screen's Kick tile opens it; the migration patch is `scripts/tools/patch_home_native_kick.patch`.
+  `kick-daemon` and token sync are unchanged.
+- **Historical: Phase 3 (switchover) is in progress / paused.** `app/app.js` already contains the Phase 3
   transport change: it calls `kick-daemon` at `http://127.0.0.1:8787` (`POST /rpc/<method>`,
   `EventSource /events`) and falls back to the Luna Node service when the daemon is unreachable or
   refuses the `file://` request, or when `localStorage["tvc.kick.transport"]` is `"luna"`.

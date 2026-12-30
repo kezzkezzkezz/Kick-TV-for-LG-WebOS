@@ -15,6 +15,7 @@ mkdir -p "$STAGE"
 cp player/webos/appinfo.json "$STAGE/"
 cp player/target-tv/armv7-unknown-linux-gnueabi/release/kickplayer "$STAGE/"
 chmod 755 "$STAGE/kickplayer"
+for i in icon.png largeIcon.png; do if [ -f "player/webos/$i" ]; then cp "player/webos/$i" "$STAGE/$i"; fi; done
 for i in icon.png largeIcon.png; do [ -f "$STAGE/$i" ] || echo "note: add $STAGE/$i (80x80 / 130x130 PNG) before packing"; done
 VER=$(sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' player/webos/appinfo.json)
 target/release/ipkpack "$STAGE" "pkg/${APP}_${VER}_arm.ipk"

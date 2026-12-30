@@ -1,3 +1,4 @@
+# Legacy migration to the old web Kick app. Afterwards apply patch_home_native_kick.patch so the Kick tile opens com.tvcontrol.nativeplayer.
 import json, re, shutil, os
 os.chdir(r"C:\Users\Kezza\lgtv\home-app")
 s = open("index.html", encoding="utf-8").read()
